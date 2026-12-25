@@ -1,0 +1,10 @@
+[Kestrel](../README.md)
+
+# Projects and issues
+
+- Use **+** in the workspace menu to add a workspace. HLD and Personal are included. Create a project or connect a local Git repository. Project prefixes are unique across workspaces.
+- In **Settings → Git & sync**, select discovery folders, automatic connection, destination workspace and sync interval. The starting folder is `~/Desktop/Code` and the default destination is HLD. Grant Desktop access in macOS if prompted. Discovery skips hidden folders, symlinks and common dependency/build directories, stops at a Git root and groups worktrees. Each root is bounded to eight levels and 4,000 folders.
+- Enable **Read GitHub issues** to import open and optionally closed issues from GitHub origins through the signed-in CLI. A source URL identifies each imported issue. Sync updates unedited imports and preserves local edits. It does not publish local edits to GitHub issues. Discovery and GitHub import are opt-in on a fresh database.
+- **Projects** supports custom logos, moving, archiving, restoring and selecting multiple projects for archive or deletion. Deletion requires typed confirmation and saves a database snapshot first. It removes local tracking data, leaves Git folders and GitHub untouched, and excludes the folder from automatic rediscovery. Reconnect the folder manually to include it again.
+- Use **C** for a new issue, **⌘K** or **/** for search, **⌘Enter** to post a comment and **Esc** to close a panel. List, board and dropdowns follow Backlog → Todo → In progress → In review → Done, with Canceled last.
+- Mention a local key such as `KES-42` in a commit subject or branch, or use a GitHub issue number such as `#42` within its project. You can also link recent commits manually.
