@@ -59,3 +59,11 @@ Run `npm run uninstall:mac` to remove the app, service, and runtime. Your [datab
 
 > [!IMPORTANT]
 > GitHub issue import keeps edits local. In a linked T3 worktree, **Mark reviewed** can push code, open a pull request, and merge it once checks and approvals pass.
+
+## Contributing
+
+[Report an issue](https://github.com/Hamish-Leahy/Kestrel/issues/new/choose) or read the [contributing guide](CONTRIBUTING.md) to set up a development copy, run tests, and open a pull request.
+
+## License
+
+Kestrel is licensed under the [Apache License 2.0](LICENSE).
