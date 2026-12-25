@@ -1,0 +1,24 @@
+name: Documentation improvement
+description: Flag missing steps, unclear instructions, or broken links.
+labels: [documentation]
+body:
+  - type: input
+    id: location
+    attributes:
+      label: Page or topic
+      description: Link to the section or name the topic you expected to find.
+      placeholder: README — Install on macOS
+    validations:
+      required: true
+  - type: textarea
+    id: gap
+    attributes:
+      label: What was missing or confusing?
+      description: Tell us what you were trying to do and where the instructions fell short.
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: Suggested correction
+      description: Share a replacement link, wording, or step that worked for you.

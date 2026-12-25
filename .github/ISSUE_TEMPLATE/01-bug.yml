@@ -1,0 +1,43 @@
+name: Bug report
+description: Report unexpected behavior in Kestrel.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: This report is public. Remove tokens, private repository names, and personal paths from logs and screenshots. Never upload your database or backups.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where did this happen?
+      options:
+        - Mac app or installer
+        - Browser
+        - Git or GitHub sync
+        - T3 Code or pull request review
+        - MCP server
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Start with the view or command you used. Avoid repeating actions that could publish or merge code.
+      placeholder: |
+        1. Open All issues.
+        2. Switch to Board.
+        3. Apply a project filter.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened?
+      description: Include what you expected and what you saw instead.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include your macOS version, Kestrel commit, and any relevant browser or CLI versions if known.

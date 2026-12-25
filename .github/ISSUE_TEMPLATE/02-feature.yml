@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest a new capability or an improvement to a workflow.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe a specific task and where you get stuck today.
+      placeholder: Every morning I filter the board to see only the issues waiting for my review.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would make this easier?
+      placeholder: I would like to save that filter and reopen it from the sidebar.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Workarounds or alternatives
+      description: How do you handle this today? What still takes extra effort?
