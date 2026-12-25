@@ -2,6 +2,8 @@
 
 # From AI assignment to merge
 
+Install the T3 CLI at `~/.t3/bin/t3` and configure the Codex provider with access to GPT-5.6 Luna. For GitHub publishing, sign in with the GitHub CLI and check `gh auth status`.
+
 1. Assign an open ticket to **AI** and choose the human reviewer. Configure additional names in **Settings → AI agents**. By default, assigning from the app queues a GPT-5.6 Luna session and can consume provider credits. Blocked tickets wait. You can turn off automatic starts or use **Resolve with AI** on an individual ticket.
 2. Kestrel sends the issue details and up to eight recent comments to T3. T3 uses a separate Git worktree and a unique issue branch. Open the linked session to inspect the work. Kestrel checks session state at startup, on focus, when you open the ticket and periodically. Stopped sessions, requests for input, failures and reported usage limits stay visible.
 3. A completed session on an active AI ticket moves it from **In progress** to **In review**. The reviewer receives an in-app alert on this Mac. Reviewer names are local labels. They do not create accounts, send email or grant GitHub approvals.
