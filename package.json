@@ -1,0 +1,46 @@
+{
+  "name": "kestrel-local",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local issue and Git tracking for humans and agents",
+  "type": "module",
+  "engines": {
+    "node": ">=24.15.0"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "check": "tsc --noEmit && biome check",
+    "format": "biome check --write",
+    "build": "tsc --noEmit && vite build && node scripts/bundle.mjs",
+    "start": "node dist/server.mjs",
+    "mcp": "node dist/mcp.mjs",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "test:e2e": "playwright test",
+    "install:mac": "npm run build && node scripts/mac.mjs install",
+    "uninstall:mac": "node scripts/mac.mjs uninstall",
+    "backup": "node dist/backup.mjs",
+    "verify": "npm run check && npm test && npm run build && npm run test:e2e"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "5.3.2",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "lucide-react": "1.96.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-markdown": "10.1.0",
+    "remark-gfm": "4.0.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.12",
+    "@playwright/test": "1.66.1",
+    "@types/node": "24.19.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.4.0",
+    "esbuild": "0.28.2",
+    "tsx": "4.23.16",
+    "typescript": "6.0.3",
+    "vite": "8.4.6"
+  }
+}

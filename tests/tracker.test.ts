@@ -1,0 +1,250 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type TestContext, test } from "node:test";
+import { discover, scanCode } from "../src/server/discovery";
+import { extractKeys, repoLogos, repositories } from "../src/server/git";
+import { openDatabase } from "../src/server/storage";
+import { githubOrigin, ingest } from "../src/server/sync";
+import {
+  initSessions,
+  launch,
+  parseLaunch,
+  refreshSession,
+  startAssigned,
+  threadState,
+} from "../src/server/t3";
+import { Tracker } from "../src/server/tracker";
+import { createIssue, search } from "../src/shared/model";
+
+function setup(t: TestContext) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "kestrel-test-")));
+  const db = openDatabase(join(dir, "state.sqlite"));
+  initSessions(db);
+  const tracker = new Tracker(db, "hld");
+  tracker.clearExamples();
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const create = (title: string, extra: object = {}) =>
+    tracker.create(createIssue.parse({ title, project: "KES", ...extra }));
+  function fixture() {
+    const root = join(dir, "Team", "Test project");
+    mkdirSync(root, { recursive: true });
+    const git = (...args: string[]) =>
+      execFileSync("git", [
+        "-c",
+        "user.name=Tester",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "-C",
+        root,
+        ...args,
+      ]);
+    git("init", "--quiet", "-b", "main");
+    writeFileSync(join(root, "logo.svg"), '<svg xmlns="http://www.w3.org/2000/svg"/>');
+    git("add", ".");
+    git("commit", "-qm", "Initial commit");
+    tracker.saveProject({ ...tracker.project("KES"), path: root }, true);
+    return { git, root };
+  }
+  return { db, tracker, dir, create, fixture };
+}
+
+test("durable issue edits are versioned, scoped and auditable", (t) => {
+  const { db, tracker, dir, create } = setup(t);
+  const issue = create("Fix satellite sync", { labels: ["Bug", "Bug"] });
+  assert.deepEqual(issue.labels, ["Bug"]);
+  const other = openDatabase(join(dir, "state.sqlite"));
+  t.after(() => other.close());
+  const agent = new Tracker(other, "hld", "AI · test");
+  const updated = agent.update({ key: issue.key, version: 1, changes: { status: "In review" } });
+  assert.equal(updated.title, issue.title);
+  assert.throws(
+    () => tracker.update({ key: issue.key, version: 1, changes: { title: "stale" } }),
+    /changed elsewhere/,
+  );
+  assert.throws(() => new Tracker(db, "personal").get(issue.key), /not found/);
+  tracker.comment({ key: issue.key, body: "Checked locally" });
+  assert.equal(agent.get(issue.key).comments, 1);
+  assert.equal(tracker.detail(issue.key).events[1].actor, "AI · test");
+  assert.equal(tracker.search(search.parse({ query: "SATELLITE" })).total, 1);
+  assert.throws(() => create("bad", { parent: "KES-99999" }));
+  assert.equal(Number(create("next").key.split("-")[1]), Number(issue.key.split("-")[1]) + 1);
+});
+test("claims skip blocked work and cannot be repeated", (t) => {
+  const { tracker, db, create } = setup(t);
+  db.prepare("UPDATE settings SET options=?").run(JSON.stringify({ autoStart: false }));
+  const a = create("Dependency");
+  const b = create("Blocked", { assignee: "AI", blockedBy: a.key, priority: "Urgent" });
+  const c = create("Ready", { assignee: "AI" });
+  assert.throws(
+    () => tracker.update({ key: a.key, version: 1, changes: { blockedBy: b.key } }),
+    /cycle/,
+  );
+  assert.equal(tracker.claim()?.issue.key, c.key);
+  assert.equal(new Tracker(db, "hld", "agent").claim(), null);
+  tracker.update({ key: a.key, version: 1, changes: { status: "Done" } });
+  assert.equal(tracker.claim()?.issue.key, b.key);
+});
+test("workspace creation, moving, archiving, restoring, deleting and exclusion", async (t) => {
+  const { tracker, db, dir, create, fixture } = setup(t);
+  const { root } = fixture();
+  const issue = create("Scoped");
+  const id = tracker.createWorkspace({ name: "New team", logo: null }).id;
+  const moved = new Tracker(db, id);
+  tracker.projectAction("KES", "move", id);
+  assert.throws(() => tracker.get(issue.key));
+  moved.projectAction("KES", "archive");
+  assert.equal(moved.issues().length, 0);
+  assert.equal(moved.projects(true).length, 1);
+  moved.projectAction("KES", "restore");
+  assert.equal(moved.get(issue.key).title, "Scoped");
+  moved.projectAction("KES", "delete");
+  assert.equal(discover(await scanCode(dir), tracker).repositories.length, 0);
+  assert.ok(realpathSync(root));
+  assert.equal(db.prepare("PRAGMA foreign_key_check").all().length, 0);
+});
+test("nested repository discovery groups worktrees, excludes symlinks and tracks Git keys", async (t) => {
+  const { tracker, dir, create, fixture } = setup(t);
+  const { git, root } = fixture();
+  const issue = create("Branch test");
+  git("branch", `fix/${issue.key.toLowerCase()}-test`);
+  git("commit", "--allow-empty", "-qm", `Resolve ${issue.key}`);
+  git("worktree", "add", "-q", "-b", "feature", join(dir, "alt"));
+  symlinkSync(root, join(dir, "symlink"));
+  const scan = await scanCode(dir);
+  assert.equal(scan.trees.length, 2);
+  assert.equal(discover(scan, tracker).repositories.length, 0);
+  const [repo] = await repositories(tracker, "KES");
+  assert.equal(repo.refs.filter((r) => r.keys.includes(issue.key)).length, 2);
+  assert.deepEqual(extractKeys("XKES-1 KES-10", new Set(["KES-1"])), []);
+  assert.equal((await repoLogos(root))[0].file, "logo.svg");
+});
+test("one-way import ignores duplicates, follows source updates, respects local edits", (t) => {
+  const { tracker } = setup(t);
+  const p = tracker.project("KES");
+  assert.equal(githubOrigin("git@github.com:org/repo.git"), "org/repo");
+  assert.equal(githubOrigin("https://github.com.evil.invalid/org/repo"), null);
+  const now = new Date().toISOString();
+  const raw = {
+    number: 22,
+    body: "Body",
+    title: "Example",
+    state: "OPEN" as const,
+    createdAt: now,
+    updatedAt: now,
+    labels: { nodes: [] },
+  };
+  const importOne = (title: string) => ingest(tracker, p, "org/repo", [{ ...raw, title }]);
+  assert.equal(importOne("One").imported, 1);
+  assert.equal(importOne("One").imported, 0);
+  assert.equal(importOne("Two").updated, 1);
+  const [i] = tracker.issues();
+  tracker.update({ key: i.key, version: i.version, changes: { title: "Local" } });
+  assert.equal(importOne("Three").updated, 0);
+  assert.equal(tracker.get(i.key).title, "Local");
+});
+test("T3 accepts MCP-prefixed thread IDs and launches the exact model once", async (t) => {
+  const { tracker, fixture, create } = setup(t);
+  fixture();
+  const issue = create("Fix server");
+  const threadId = "mcp:ab34948e-35f2-4dfd-bb23-86b0f4d3cdfa";
+  const link = "https://app.t3.codes/threads/test/mcp%3Aexample";
+  assert.equal(parseLaunch(JSON.stringify({ threadId, link }))?.thread, threadId);
+  assert.equal(parseLaunch(threadId)?.thread, threadId);
+  let launches = 0;
+  async function cli(args: string[], message?: string) {
+    if (args[1] === "list") return "[]";
+    if (args[1] === "show") return JSON.stringify({ thread: { threadId, link, status: "completed" } });
+    assert.ok(
+      args.includes("gpt-5.6-luna") && args.includes("--worktree") && message?.includes(issue.title),
+    );
+    launches++;
+    return JSON.stringify({ threadId, link });
+  }
+  const result = await launch(tracker, issue.key, 1, cli);
+  assert.equal(result?.link, link);
+  assert.equal(tracker.get(issue.key).status, "In progress");
+  await assert.rejects(launch(tracker, issue.key, 2, cli), /already linked/);
+  assert.equal(launches, 1);
+  assert.equal((await refreshSession(tracker, issue.key, cli))?.status, "completed");
+});
+test("T3 can recover a lost launch response by matching the exact worktree branch", async (t) => {
+  const { tracker, fixture, create } = setup(t);
+  fixture();
+  const issue = create("Reconnect");
+  const row = {
+    title: `${issue.key} · Reconnect`,
+    model: "gpt-5.6-luna",
+    threadId: "mcp:abc123",
+    branch: "",
+    status: "running",
+  };
+  const result = await launch(tracker, issue.key, 1, async (args) => {
+    if (args[1] === "list") return JSON.stringify([row]);
+    if (args[1] === "show") return JSON.stringify({ thread: row });
+    row.branch = args[args.indexOf("--branch") + 1];
+    return "{}";
+  });
+  assert.equal(result?.thread, "mcp:abc123");
+});
+test("human assignment automatically starts once and notifies the selected reviewer only on completion", async (t) => {
+  const { db, tracker, create, fixture } = setup(t);
+  fixture();
+  const item = create("Human handoff");
+  const assigned = tracker.update({
+    key: item.key,
+    version: 1,
+    changes: { assignee: "AI", reviewer: "Reviewer" },
+  });
+  assert.equal(assigned.jobStatus, "Queued");
+  assert.equal(tracker.claim(), null);
+  let count = 0;
+  const row = {
+    threadId: "mcp:abc123",
+    link: "https://app.t3.codes/threads/test/mcp%3Aabc123",
+    status: "running",
+  };
+  const cli = async (args: string[]) => {
+    if (args[1] === "list") return "[]";
+    if (args[1] === "show") return JSON.stringify({ thread: row });
+    count++;
+    return JSON.stringify(row);
+  };
+  await Promise.all([startAssigned(db, cli), startAssigned(db, cli)]);
+  assert.equal(count, 1);
+  assert.equal(tracker.get(item.key).status, "In progress");
+  row.status = "interrupted";
+  assert.equal((await refreshSession(tracker, item.key, cli))?.status, "Stopped");
+  assert.equal(tracker.get(item.key).status, "In progress");
+  row.status = "completed";
+  await refreshSession(tracker, item.key, cli);
+  await refreshSession(tracker, item.key, cli);
+  assert.equal(tracker.get(item.key).status, "In review");
+  assert.equal(tracker.state().alerts.filter((a) => a.message.includes("Reviewer")).length, 1);
+  assert.equal(
+    threadState({ thread: { status: "failed" }, error: "You ran out of credits" }).status,
+    "Out of credits",
+  );
+  assert.equal(
+    threadState({ thread: { status: "waiting", pendingRequestCount: 1 } }).status,
+    "Waiting for input",
+  );
+});
+test("bulk deletion is transactional and manually removed repos remain excluded", async (t) => {
+  const { tracker, create, fixture, dir } = setup(t);
+  fixture();
+  const first = create("Linked");
+  const second = create("Other", { project: "INF", parent: first.key });
+  assert.throws(() => tracker.batchProjects(["KES", "BAD"], "delete"));
+  assert.equal(tracker.get(first.key).title, "Linked");
+  tracker.batchProjects(["KES", "WEB"], "delete");
+  assert.equal(tracker.get(second.key).parent, null);
+  assert.equal(discover(await scanCode(dir), tracker).repositories.length, 0);
+});
