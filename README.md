@@ -1,56 +1,105 @@
-# Kestrel · Your local AI planning hub
+<div align="center">
 
-Keep the first sketch, the feature brief and the work that ships it together. Kestrel brings ideas, notes, issues and codebase documentation into one searchable Home on your Mac. Plan on your own, prepare a brief for an AI agent, or follow a change through review and merge.
+<img src="public/kestrel.svg" width="72" alt="Kestrel logo" />
 
-[Install Kestrel Desktop](#install-on-a-mac) · [Login service home](http://127.0.0.1:4317/) · [All issues](http://127.0.0.1:4317/#/personal/issues) · [Documentation](http://127.0.0.1:4317/#/personal/documentation) · [Personal](http://127.0.0.1:4317/#/personal/home)
+# Kestrel
 
-## Start at Home
+**Your local AI planning hub.** Keep the first sketch, the feature brief and the work that ships it together.
 
-- **New item** or **N** opens the current section’s editor. Features opens a feature, Notes opens a note, and All issues opens an issue. Home remembers the last type you chose. Use the arrow to pick Issue, Idea, Feature, Task, Bug, Research, Note or Documentation. The local database remembers the choice across workspaces, the browser and the Mac app. **C** always opens a new issue.
-- **All items** combines issues, plans and documents. Search their text or filter by type and project. The Workspace tabs open individual collections. Bugs and Features also include open issues with matching labels. **All issues** keeps the original list, board, filters and bulk actions.
-- Choose **By project** in Home or a Workspace collection to see collapsible groups with counts and a separate **No project** group. Use **+** on a group to create there, or filter by a single project to prefill it in **New item**. Select **All projects** to clear the filter.
-- **Roadmap** puts active work in Now, Next and Later. Drag a plan or change its horizon in the editor. Issues follow their status. In progress and In review appear in Now, Todo in Next and Backlog in Later.
-- An idea needs only a title. Flesh it out with context and acceptance criteria, change its type to Feature, or preview and copy an **AI brief**. Kestrel assembles the brief with a local template. It never calls an AI provider to write it.
-- **Turn into issue** creates one unassigned issue and links the original in **Archive**. Now becomes In progress, Next becomes Todo and Later becomes Backlog. No session starts on conversion. Moving or archiving a project includes its plans. Deleting a project keeps the plans and documents in the workspace with no project.
+[![macOS 13.5+](https://img.shields.io/badge/macOS-13.5%2B-111111?logo=apple&logoColor=white)](#install)
+[![Node.js 24.15+](https://img.shields.io/badge/Node.js-24.15%2B-339933?logo=nodedotjs&logoColor=white)](#build-from-source)
+[![Local first](https://img.shields.io/badge/data-local%20first-EA501C)](#data-security-and-recovery)
+[![MCP compatible](https://img.shields.io/badge/MCP-compatible-C84012)](#connect-ai-agents)
 
-## Find your work
+[Features](#features) · [Screenshots](#screenshots) · [Install](#install) · [Using Kestrel](#using-kestrel) · [Connect AI agents](#connect-ai-agents) · [Data](#data-security-and-recovery) · [Development](#development)
 
-- **My work** includes issues, ideas, features, tasks, bugs, research, notes and documentation assigned to you. Local plans and documents default to you. The eight choices in **New item** share the title and description while you switch types.
-- **AI queue** shows open AI issues, planning items assigned to AI and drafts awaiting review. Assigning a plan or document makes it available to connected MCP clients without starting a T3 session. Use `search_plans` with `assignee: "AI"` and `needsReview: false` to find queued drafts.
-- **AI review** shows AI issues awaiting human review, drafts created or edited by agents and saved documents generated from code. **Mark reviewed** on a plan or document acknowledges that version locally and returns AI assignments to you. Later AI edits reopen review. Issues with a worktree follow the separate publishing flow below.
-- **Archive** includes archived issues, plans, documents and projects. Expand a project to see its contents. Restore the project to reopen them. Items archived separately stay in Archive. Originals linked to issues remain read-only.
-- Each view supports search, type filters and **By project**. Choose **Issues** for the original issue tools.
+Guides: [Projects and issues](docs/projects.md) · [From AI assignment to merge](docs/review.md) · [Connect an MCP client](docs/mcp.md) · [Data and recovery](docs/data.md) · [Development](docs/development.md)
 
-## Document a codebase
+</div>
 
-Open **Documentation → New item** to write Markdown and preview it. For an automatic draft, select a project with a connected repository and choose **Generate from code**. Review and edit the result before saving. Generating again asks before replacing existing text.
+Kestrel brings ideas, notes, issues and codebase documentation into one searchable Home on your Mac. Plan on your own, prepare a brief for an AI agent, or follow a change through review and merge. Everything stays in a local SQLite database.
 
-Kestrel inspects the latest local commit, lists languages and folders, and samples entry points, declarations, tests and documentation. It also lists package scripts and dependencies when available. It skips uncommitted edits, hidden paths, symbolic links and common build directories. It runs no project scripts and writes no repository files. The guide is a snapshot. Regenerate it when the code changes.
+## Features
 
-Plans and documents live in the same SQLite database as issues. Connected MCP clients can read saved content. GitHub sync, T3 sessions and PR publishing are separate integrations that can use external services.
+| | |
+| --- | --- |
+| **Plan** | Capture ideas, features, tasks, bugs, research notes and documentation. Turn an idea into an issue or prepare an **AI brief** with a local template. |
+| **Track** | Issues move through Backlog, Todo, In progress, In review and Done. Use the list, board, filters, bulk actions and a Roadmap of Now, Next and Later. |
+| **Document** | Write Markdown with live preview, or generate a draft guide from a connected repository without running project scripts. |
+| **Connect** | Sync issues from GitHub, link Git commits and branches, and let AI agents read and update work through MCP. |
+| **Review** | Track AI sessions, review worktrees and publish reviewed changes as GitHub pull requests that merge only after checks and approvals. |
+| **Own your data** | A single local database with encrypted desktop backups, no account and no password reset. Your data never leaves your Mac unless you connect an external service. |
 
-## Install on a Mac
+## Screenshots
 
-Open the DMG for your Mac, drag **Kestrel** to **Applications**, eject the disk image and open the copy in Applications. The desktop app requires macOS 13.5 or later. It uses macOS WebKit and includes Node, SQLite, the local server and the MCP bridge. The local build is ad-hoc signed. See **Install Help.txt** on the disk image for first-open instructions.
+<div align="center">
+  <img src="docs/images/home.png" alt="Kestrel Home showing items across types, projects and statuses" width="100%" />
+</div>
+
+<br />
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/roadmap.png" alt="Roadmap with Now, Next and Later columns" width="100%" />
+      <p align="center"><b>Roadmap</b><br /><sub>Active work in Now, Next and Later, with plans and issues side by side.</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/images/issues-board.png" alt="All issues board grouped by status" width="100%" />
+      <p align="center"><b>Issue board</b><br /><sub>Backlog through Done, with projects, labels, priority and assignees.</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/issue-detail.png" alt="Issue detail with AI context, activity and details panel" width="100%" />
+      <p align="center"><b>Issue detail</b><br /><sub>Description, AI context, activity history and the suggested branch.</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/images/documentation.png" alt="Documentation list for projects in a workspace" width="100%" />
+      <p align="center"><b>Documentation</b><br /><sub>Markdown guides and generated codebase overviews, kept with each project.</sub></p>
+    </td>
+  </tr>
+</table>
+
+<p align="center"><sub>Demo data is fictional. Screenshots were taken from a temporary database.</sub></p>
+
+## Install
+
+### Kestrel Desktop for macOS
+
+1. Open the DMG for your Mac, drag **Kestrel** to **Applications**, eject the disk image and open the copy in Applications. The desktop app requires macOS 13.5 or later. It uses macOS WebKit and includes Node, SQLite, the local server and the MCP bridge. The local build is ad-hoc signed. See **Install Help.txt** on the disk image for first-open instructions.
+2. Review the local database location and choose whether to include example issues.
+3. Choose and confirm a password of at least 12 characters. **Save it somewhere safe. There is no password reset.** The password protects the database and its backups.
+4. Choose **Allow local MCP access** to set up clients or **Skip for now** to keep access off. You can return through **MCP server** in the sidebar.
+5. Enter your display name and choose **Launch Kestrel**. On later launches, unlock the database with your password. If setup was interrupted, it resumes after unlock.
+
+<details>
+<summary><b>First-open and privacy prompts</b></summary>
+
+<br />
 
 If macOS cannot verify the developer, only proceed if you trust the source and have verified the download. After attempting to launch Kestrel, open **System Settings → Privacy & Security**, find Kestrel in Security and choose **Open Anyway**. Stop if macOS reports malware, damage or a threat to your computer. See [Apple’s guidance](https://support.apple.com/102445).
 
 When connecting a repository, click **Allow** if macOS requests access to the folder or drive you selected. To revisit a denial, use **System Settings → Privacy & Security → Files & Folders → Kestrel**, then **Projects → Rescan**. You can use Personal without granting access to a repository.
 
-1. Review the local database location and choose whether to include example issues.
-2. Choose and confirm a password of at least 12 characters. **Save it somewhere safe. There is no password reset.** The password protects the database and its backups.
-3. Choose **Allow local MCP access** to set up clients or **Skip for now** to keep access off. You can return through **MCP server** in the sidebar.
-4. Enter your display name and choose **Launch Kestrel**. On later launches, unlock the database with your password. If setup was interrupted, it resumes after unlock.
-
 The desktop app starts with a separate database under `~/Library/Application Support/Kestrel Desktop`. It leaves any existing Kestrel login service and data in place. The backend starts with the app and quits with it, so scheduled sync, review polling and MCP access require the app to be open and unlocked. Automatic T3 launches and GitHub sync start disabled. Optional repository, GitHub and T3 integrations require their respective tools.
 
-### Build the DMG from source
+</details>
+
+### Build from source
 
 On a Mac with Node.js 24.15 or newer and Xcode Command Line Tools, run `npm ci` and `npm run dmg:mac`. The build checks the pinned SHA-256 hashes for the Node 24.24.0 runtime and the Python tools used to lay out the installer. It strips debug symbols, signs the app and verifies the compressed image in `dist/`. The packaging tools run in a temporary directory and stay out of the app. The architecture follows the Node installation used to build it. The build does not install the app or start a login service.
 
+<details>
+<summary><b>Notarized release builds</b></summary>
+
+<br />
+
 For distribution, install your **Developer ID Application** identity in Keychain and configure a **notarytool** Keychain profile. Set `KESTREL_DEVELOPER_ID` to the full certificate name and `KESTREL_NOTARY_PROFILE` to the profile name. Run `npm run dmg:release` to sign the nested binaries, app and image, submit the DMG to Apple and staple the accepted ticket. The release command requires the credentials and outputs a separate `-notarized.dmg` only after validation. See [Apple’s notarization guide](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
 
-### Optional login service for source checkouts
+</details>
+
+### Login service for source checkouts
 
 This separate installation uses an unencrypted SQLite database and starts at login. Running its installer restarts the service.
 
@@ -86,7 +135,39 @@ Kestrel keeps its SQLite database in `~/Library/Application Support/Kestrel`. Be
 
 The password confirms local updates only. SQLite and backups remain unencrypted. The installer saves a salted verifier in `.update-password` in the data folder. If you forget the password, move that file aside and create a new password on the next install. Anyone with write access to that folder can also reset it.
 
-## Organize work
+## Using Kestrel
+
+<details open>
+<summary><b>Home and new items</b></summary>
+
+<br />
+
+- **New item** or **N** opens the current section’s editor. Features opens a feature, Notes opens a note, and All issues opens an issue. Home remembers the last type you chose. Use the arrow to pick Issue, Idea, Feature, Task, Bug, Research, Note or Documentation. The local database remembers the choice across workspaces, the browser and the Mac app. **C** always opens a new issue.
+- **All items** combines issues, plans and documents. Search their text or filter by type and project. The Workspace tabs open individual collections. Bugs and Features also include open issues with matching labels. **All issues** keeps the original list, board, filters and bulk actions.
+- Choose **By project** in Home or a Workspace collection to see collapsible groups with counts and a separate **No project** group. Use **+** on a group to create there, or filter by a single project to prefill it in **New item**. Select **All projects** to clear the filter.
+- **Roadmap** puts active work in Now, Next and Later. Drag a plan or change its horizon in the editor. Issues follow their status. In progress and In review appear in Now, Todo in Next and Backlog in Later.
+- An idea needs only a title. Flesh it out with context and acceptance criteria, change its type to Feature, or preview and copy an **AI brief**. Kestrel assembles the brief with a local template. It never calls an AI provider to write it.
+- **Turn into issue** creates one unassigned issue and links the original in **Archive**. Now becomes In progress, Next becomes Todo and Later becomes Backlog. No session starts on conversion. Moving or archiving a project includes its plans. Deleting a project keeps the plans and documents in the workspace with no project.
+
+</details>
+
+<details>
+<summary><b>Find your work</b></summary>
+
+<br />
+
+- **My work** includes issues, ideas, features, tasks, bugs, research, notes and documentation assigned to you. Local plans and documents default to you. The eight choices in **New item** share the title and description while you switch types.
+- **AI queue** shows open AI issues, planning items assigned to AI and drafts awaiting review. Assigning a plan or document makes it available to connected MCP clients without starting a T3 session. Use `search_plans` with `assignee: "AI"` and `needsReview: false` to find queued drafts.
+- **AI review** shows AI issues awaiting human review, drafts created or edited by agents and saved documents generated from code. **Mark reviewed** on a plan or document acknowledges that version locally and returns AI assignments to you. Later AI edits reopen review. Issues with a worktree follow the separate publishing flow below.
+- **Archive** includes archived issues, plans, documents and projects. Expand a project to see its contents. Restore the project to reopen them. Items archived separately stay in Archive. Originals linked to issues remain read-only.
+- Each view supports search, type filters and **By project**. Choose **Issues** for the original issue tools.
+
+</details>
+
+<details>
+<summary><b>Organize work and projects</b></summary>
+
+<br />
 
 - Use **+** in the workspace menu to add a workspace. New databases start with one Personal workspace and a Personal project. Optional sample issues are added to that project. Create a project or connect a local Git repository. Project prefixes are unique across workspaces.
 - In **Settings → Git & sync**, select discovery folders, automatic connection, destination workspace and sync interval. The starting folder is `~/Desktop/Code` and the default destination is Personal. Use **Add folder** to choose folders on your Mac. In the project editor, **Choose repository** selects an individual Git root. Discovery skips hidden folders, symlinks and common dependency/build directories, stops at a Git root and groups worktrees. Each root is bounded to eight levels and 4,000 folders.
@@ -98,7 +179,25 @@ The password confirms local updates only. SQLite and backups remain unencrypted.
 - Use **C** for a new issue, **⌘K** or **/** for search, **⌘Enter** to post a comment and **Esc** to close a panel. List, board and dropdowns follow Backlog → Todo → In progress → In review → Done, with Canceled last.
 - Mention a local key such as `KES-42` in a commit subject or branch, or use a GitHub issue number such as `#42` within its project. You can also link recent commits manually.
 
-## Assign, review and merge
+</details>
+
+<details>
+<summary><b>Document a codebase</b></summary>
+
+<br />
+
+Open **Documentation → New item** to write Markdown and preview it. For an automatic draft, select a project with a connected repository and choose **Generate from code**. Review and edit the result before saving. Generating again asks before replacing existing text.
+
+Kestrel inspects the latest local commit, lists languages and folders, and samples entry points, declarations, tests and documentation. It also lists package scripts and dependencies when available. It skips uncommitted edits, hidden paths, symbolic links and common build directories. It runs no project scripts and writes no repository files. The guide is a snapshot. Regenerate it when the code changes.
+
+Plans and documents live in the same SQLite database as issues. Connected MCP clients can read saved content. GitHub sync, T3 sessions and PR publishing are separate integrations that can use external services.
+
+</details>
+
+<details>
+<summary><b>Assign, review and merge</b></summary>
+
+<br />
 
 1. Assign an open ticket to **AI** and choose the human reviewer. Configure additional names in **Settings → AI agents**. By default, assigning from the app queues a T3 session and can consume provider credits. Blocked tickets wait. You can turn off automatic starts or use **Resolve with AI** on an individual ticket.
 2. **Resolve with AI** lets you preview the issue details and up to eight recent comments (4,000 characters each) before starting T3 in a separate Git worktree. Open the issue to see the session status, branch and latest available assistant reply. Use **Open in T3** to answer a question. Posting a Kestrel comment does not send a message to a running session. Filter **Activity** by **AI** for recorded agent events or **Comments** for discussion.
@@ -109,7 +208,12 @@ The password confirms local updates only. SQLite and backups remain unencrypted.
 
 Publishing requires a GitHub origin with a matching push destination, a fetched `origin/main`, a Git author identity, and permission to push and merge. Reviews with no linked T3 worktree can be completed locally. Only connect trusted repositories. Git commands can run local repository hooks and filters.
 
-### Resolve merge conflicts
+</details>
+
+<details>
+<summary><b>Resolve merge conflicts</b></summary>
+
+<br />
 
 When GitHub reports a conflict with `main`, open the issue to see the conflicting files, PRs that introduced conflicts on `main`, and conflicting open PRs. Kestrel fetches missing Git objects and compares commits with `git merge-tree` without checking out branches. It checks up to 50 open and 50 merged PRs targeting `main` and flags incomplete scans. File overlap alone does not identify a conflict.
 
@@ -117,7 +221,9 @@ When GitHub reports a conflict with `main`, open the issue to see the conflictin
 
 T3 works on the selected branch, merges `origin/main` locally, and checks compatibility with the other PRs. Open either issue to follow the same session. When T3 finishes, each issue returns to **In review** with its original reviewer and PR. Inspect the result and use **Mark reviewed** separately for each PR you want to publish or merge.
 
-## Connect an MCP client
+</details>
+
+## Connect AI agents
 
 ### Kestrel Desktop
 
@@ -140,7 +246,7 @@ Clients can read all workspaces. Restrict writes and claims in **Settings → AI
 
 Use `search_plans`, `get_plan`, `create_plan` and `update_plan` for planning items and documentation. Documents use kind `Documentation` and store Markdown in `description`. Use `promote_plan` with a project and the latest plan version for an approved conversion to an issue. Documents stay separate from the issue queue.
 
-### Use Kestrel skills in T3 Code
+### Kestrel skills for T3 Code
 
 Add the generated `kestrel` server to T3 Code at the project level for one project or at the environment level for all local projects. To install the five skills for the local Codex provider, run these commands from this checkout. They skip existing files.
 
@@ -160,7 +266,7 @@ In a fresh T3 Code session, ask in plain language or name a skill with `$`. Subs
 | [`$kestrel-activity`](skills/kestrel-activity/SKILL.md) | Summarize today's APP changes and related commits. | `activity_since`, `git_activity` |
 | [`$kestrel-work`](skills/kestrel-work/SKILL.md) | Claim the next eligible AI Todo in APP and report its key. | `claim_next`, `add_comment`, `update_issue` |
 
-## Data and recovery
+## Data, security and recovery
 
 ### Encrypted desktop database
 
@@ -194,3 +300,7 @@ The Vite UI runs on 127.0.0.1 port 5173 with the API on port 4318. Without an ex
 `npm run verify` checks TypeScript and Biome, runs Node tests, builds the app and runs Playwright. Local browser tests use Chrome. For bundled Chromium run `npx playwright install chromium` then `CI=1 npm run verify`. Tests use temporary SQLite files, local Git worktrees and simulated GitHub and T3 responses. CI also checks Swift, the app plist and npm dependencies. To exercise onboarding against a mounted DMG after building the project, run `KESTREL_TEST_APP="/Volumes/Install Kestrel/Kestrel.app" npx playwright test tests/e2e/onboarding.spec.ts`. The tests use temporary home directories for both the database and the client configurations.
 
 See [AGENTS.md](AGENTS.md) for the contributor workflow. The shared data contract is in [model.ts](src/shared/model.ts), migrations in [storage.ts](src/server/storage.ts), issue rules in [tracker.ts](src/server/tracker.ts), and the PR lifecycle in [reviews.ts](src/server/reviews.ts).
+
+## License and contributing
+
+Kestrel is licensed under the [Apache License 2.0](LICENSE). To report a bug or propose a change, read [CONTRIBUTING.md](CONTRIBUTING.md) first. It describes the local workflow, issue templates and what to remove from screenshots and logs.
