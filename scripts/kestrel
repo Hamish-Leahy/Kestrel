@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+case "${1:-}" in
+  update)
+    [ "$#" -eq 1 ] || { echo "Usage: kestrel update" >&2; exit 2; }
+    updater="$HOME/Library/Application Support/Kestrel/runtime/update.sh"
+    if [ ! -f "$updater" ]; then
+      echo "Updater missing. Visit https://kestrel.hldgroup.org/#updates for installation instructions." >&2
+      exit 1
+    fi
+    exec /bin/sh "$updater" ;;
+  ""|help|--help|-h) echo "Usage: kestrel update" ;;
+  *) echo "Usage: kestrel update" >&2; exit 2 ;;
+esac

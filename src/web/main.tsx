@@ -1,20 +1,22 @@
+import { defaultWorkspace } from "../shared/model";
 import { NewWorkspace } from "./management";
 import "@fontsource-variable/inter";
 import "./style.css";
 import {
   Archive,
-  Bell,
   Check,
   ChevronRight,
   ChevronsUpDown,
   CircleUserRound,
   ClipboardCheck,
-  Ellipsis,
+  Coins,
   FolderKanban,
   GitBranch,
+  House,
   Layers3,
   PanelLeft,
   PanelLeftOpen,
+  Pencil,
   PlugZap,
   Plus,
   Search,
@@ -24,42 +26,70 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import type { Changes, Draft, Issue, Project, Repository, State, Workspace } from "../shared/model";
-import { Editor, IssueDetail } from "./editor";
-import { Avatar, api, errorText, Name, Notice, Popup, ProjectIcon } from "./ui";
+import type {
+  Changes,
+  Draft,
+  Issue,
+  ItemType,
+  Plan,
+  PlanDraft,
+  Project,
+  Repository,
+  State,
+  Workspace,
+} from "../shared/model";
+import { desktopEnabled } from "./desktop";
+import { IssueDetail } from "./issue";
+import { collections } from "./item-types";
+import { CreateItem, NewItem } from "./new-item";
+import { Notifications } from "./notifications";
+import { Onboarding } from "./onboarding";
+import { Home, type HubView, PlanEditor } from "./planning";
+import { Profile } from "./settings";
+import { Tokens, UsagePeriod } from "./tokens";
+import { Avatar, api, desktopSession, errorText, Modal, Name, Notice, Popup, ProjectIcon } from "./ui";
 import { IssueViews } from "./views";
+import { inWorkView } from "./work";
 import { CommandMenu, GitActivity, Preferences, ProjectForm, Projects } from "./workspace";
 
 const navigation = {
-  reviews: { name: "Reviews", icon: ClipboardCheck },
-  mine: { name: "My issues", icon: CircleUserRound },
+  home: { name: "Home", icon: House },
+  ...collections,
+  reviews: { name: "AI review", icon: ClipboardCheck },
+  mine: { name: "My work", icon: CircleUserRound },
   ai: { name: "AI queue", icon: Sparkles },
   issues: { name: "All issues", icon: Layers3 },
   projects: { name: "Projects", icon: FolderKanban },
   git: { name: "Git activity", icon: GitBranch },
   archive: { name: "Archive", icon: Archive },
+  tokens: { name: "Tokens", icon: Coins },
 };
 type Page = keyof typeof navigation;
 type Overlay =
-  | { kind: "search" | "settings" | "mcp" | "workspace" }
+  | { kind: "search" | "settings" | "profile" | "mcp" | "workspace" }
+  | { kind: "archiveDone"; issues: Issue[] }
   | { kind: "project"; project?: Project }
+  | { kind: "plan"; initial: Partial<PlanDraft> }
   | { kind: "create"; initial: Partial<Draft> };
 const route = () => {
-  const [, space, page, key] = location.hash.split("/");
+  const [, space, page, key, alertId] = location.hash.split("/");
   return {
-    space: space || "hld",
-    page: page || "issues",
+    space: space || defaultWorkspace,
+    page: !page || page === "hub" ? "home" : page,
     key,
+    alertId: Number(alertId),
   };
 };
-export const go = (space: Workspace, page = "issues", key = "") => {
+export const go = (space: Workspace, page = "home", key = "") => {
   location.hash = `/${space}/${page}${key ? `/${key}` : ""}`;
 };
 function App() {
-  const [{ space, page, key }, setRoute] = useState(route);
+  const [{ space, page, key, alertId }, setRoute] = useState(route);
   const [data, setData] = useState<State>();
   const [git, setGit] = useState<Repository[]>([]);
+  const [hubTab, selectTab] = useState<{ scope: string; view: HubView }>();
   const [showAll, setShowAll] = useState(false);
+  const [projectFilters, setProjectFilters] = useState<Record<string, string>>({});
   const [offline, setOffline] = useState(false);
   const [overlay, setOverlay] = useState<Overlay>();
   const [collapsed, collapse] = useState(localStorage.getItem("collapsed") === "1");
@@ -67,6 +97,7 @@ function App() {
   const [message, notify] = useState("");
   const [gitBusy, setGitBusy] = useState(false);
   const [inlineBusy, setInlineBusy] = useState(false);
+  const [usageDays, setUsageDays] = useState(30);
   const lastRequest = useRef(0);
   const latestGit = useRef(0);
   const noticeTimer = useRef<number>(0);
@@ -80,7 +111,7 @@ function App() {
     try {
       const value = await api<State>(space, "state");
       if (!value.spaces.some((w) => w.id === space)) {
-        go("hld");
+        go(defaultWorkspace);
         return;
       }
       if (n === lastRequest.current) {
@@ -121,7 +152,7 @@ function App() {
   useEffect(() => {
     let active = true;
     async function poll() {
-      if (document.hidden) return;
+      if (document.hidden && !desktopEnabled()) return;
       try {
         const result = await api<{ revision: number }>(space, "revision");
         if (active && (offline || data?.revision !== result.revision)) await refresh();
@@ -138,11 +169,13 @@ function App() {
       void api(space, "sessions", {}).catch(() => {});
     }
     window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", poll);
     return () => {
       active = false;
       clearInterval(interval);
       clearInterval(gitInterval);
       window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", poll);
     };
   }, [data, refresh, refreshGit, space, offline]);
   useEffect(() => {
@@ -163,53 +196,129 @@ function App() {
   const currentSpace = data?.spaces?.find((w) => w.id === space);
   const spaceName = currentSpace?.name ?? space;
   const title = project?.name ?? navigation[current].name;
-  const active = data?.issues.filter((i) => !i.archived) ?? [];
-  const filtered = (data?.issues ?? []).filter((i) => {
-    if (current === "archive") return i.archived;
-    if (i.archived) return false;
-    if (project) return i.project === project.key;
-    if (current === "reviews") return i.status === "In review" && !!i.reviewer;
-    if (current === "mine") return i.assignee === "Me";
-    if (current === "ai") return i.assignee === "AI" && !["Done", "Canceled"].includes(i.status);
-    return true;
-  });
+  const workView =
+    current === "mine" || current === "ai" || current === "reviews" || current === "archive"
+      ? current
+      : undefined;
+  const filtered = (data?.issues ?? []).filter((i) =>
+    workView ? inWorkView(i, workView) : !i.archived && (!project || i.project === project.key),
+  );
   const selected = key ? data?.issues.find((i) => i.key === key) : undefined;
+  const selectedPlan = key?.startsWith("plan-")
+    ? data?.plans.find((p) => `plan-${p.id}` === key)
+    : undefined;
   useEffect(() => {
-    document.title = `${data?.alerts?.length ? `(${data.alerts.length}) ` : ""}${selected ? `${selected.key} ${selected.title}` : title} · ${spaceName} · Kestrel`;
-  }, [selected, title, spaceName, data?.alerts?.length]);
+    // Notification links from the app, browser and macOS share the same one-time read action.
+    if (!alertId || data?.workspace !== space || !key) return;
+    history.replaceState(null, "", `#/${space}/${page}/${key}`);
+    setRoute(route());
+    if (!data.alerts.some((a) => a.id === alertId && a.key === key && a.workspace === space)) return;
+    void api(space, "read-alert", { id: alertId })
+      .then(() => {
+        if (route().space === space) return refresh();
+      })
+      .catch(() => notice("Couldn't mark the notification as read"));
+  }, [alertId, data, key, page, space, refresh, notice]);
+  useEffect(() => {
+    document.title = `${data?.alerts?.length ? `(${data.alerts.length}) ` : ""}${selected ? `${selected.key} ${selected.title}` : (selectedPlan?.title ?? title)} · ${spaceName} · Kestrel`;
+  }, [selected, selectedPlan, title, spaceName, data?.alerts?.length]);
+  const collection = Object.hasOwn(collections, current)
+    ? collections[current as keyof typeof collections].kind
+    : undefined;
+  const scopeKey = `${space}/${page}`;
+  const tab = hubTab?.scope === scopeKey ? hubTab.view : "all";
+  const filter = tab === "issues" ? "" : projectFilters[scopeKey];
+  const scope =
+    filter === "none" ||
+    data?.projects.some((p) => p.key === filter) ||
+    (current === "archive" && data?.archivedProjects.some((p) => p.key === filter))
+      ? filter
+      : "";
+  const initialProject =
+    project?.key ??
+    data?.projects.find((p) => p.key === scope)?.key ??
+    (!scope && space === defaultWorkspace
+      ? data?.projects.find((p) => p.key === "PER")?.key
+      : undefined);
+  const issuePage = current === "issues" || tab === "issues";
+  const defaultType = collection ?? (issuePage ? "Issue" : (data?.options.lastItemType ?? "Idea"));
+  const remember = useCallback(
+    (type: ItemType) => {
+      if (data?.options.lastItemType === type) return;
+      setData((old) => old && { ...old, options: { ...old.options, lastItemType: type } });
+      void api(space, "item-type", { type }).catch(() => {
+        notice("Couldn’t save the default item type");
+        void refresh();
+      });
+    },
+    [data?.options.lastItemType, space, notice, refresh],
+  );
+  const issueDefaults = useCallback(
+    (): Partial<Draft> => ({
+      project: initialProject,
+      status: data?.options.defaultStatus,
+      priority: data?.options.defaultPriority,
+      description: data?.options.template,
+      labels: data?.options.defaultLabels
+        .split(",")
+        .map((x) => x.trim())
+        .filter(Boolean),
+      assignee: current === "ai" ? "AI" : current === "mine" ? "Me" : data?.options.defaultAssignee,
+    }),
+    [initialProject, current, data],
+  );
   const newIssue = useCallback(
-    (initial: Partial<Draft> = {}) =>
-      !data?.projects.length
-        ? setOverlay({ kind: "project" })
-        : setOverlay({
-            kind: "create",
-            initial: {
-              project: project?.key,
-              status: data?.options.defaultStatus,
-              priority: data?.options.defaultPriority,
-              description: data?.options.template,
-              labels: data?.options.defaultLabels
-                .split(",")
-                .map((x) => x.trim())
-                .filter(Boolean),
-              assignee:
-                current === "ai" ? "AI" : current === "mine" ? "Me" : data?.options.defaultAssignee,
-              ...initial,
-            },
-          }),
-    [project, current, data],
+    (initial: Partial<Draft> = {}) => {
+      remember("Issue");
+      if (!data?.projects.length) return setOverlay({ kind: "project" });
+      setOverlay({
+        kind: "create",
+        initial: {
+          ...issueDefaults(),
+          ...initial,
+        },
+      });
+    },
+    [issueDefaults, data, remember],
   );
   const close = () => setOverlay(undefined);
+  const newPlan = useCallback(
+    (initial: Partial<PlanDraft> = {}) => {
+      remember(initial.kind ?? "Idea");
+      setOverlay({
+        kind: "plan",
+        initial: { project: initialProject, assignee: current === "ai" ? "AI" : "Me", ...initial },
+      });
+    },
+    [initialProject, current, remember],
+  );
+  const newItem = useCallback(
+    (type: ItemType) => {
+      if (type === "Issue") newIssue();
+      else newPlan({ kind: type });
+    },
+    [newIssue, newPlan],
+  );
+  const openPlan = (plan: Plan) => {
+    close();
+    go(space, workView || collection === plan.kind ? page : "home", `plan-${plan.id}`);
+  };
   const openIssue = (id: string) => {
     close();
     go(space, page, id);
   };
   const editProject = (p?: Project) => setOverlay({ kind: "project", project: p });
-  const preferences = (mcp = false) => setOverlay({ kind: mcp ? "mcp" : "settings" });
   const search = () => setOverlay({ kind: "search" });
   useEffect(() => {
     function shortcuts(e: KeyboardEvent) {
-      if (e.defaultPrevented || e.altKey || overlay || document.querySelector(".popup")) return;
+      if (
+        e.defaultPrevented ||
+        e.altKey ||
+        overlay ||
+        selectedPlan ||
+        document.querySelector(".popup, .issue-confirm[open]")
+      )
+        return;
       if ((e.metaKey || e.ctrlKey) && e.key === "k") {
         e.preventDefault();
         setOverlay({ kind: "search" });
@@ -226,6 +335,10 @@ function App() {
         e.preventDefault();
         newIssue();
       }
+      if (e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        newItem(defaultType);
+      }
       if (e.key === "/") {
         e.preventDefault();
         setOverlay({ kind: "search" });
@@ -234,21 +347,35 @@ function App() {
     }
     window.addEventListener("keydown", shortcuts);
     return () => window.removeEventListener("keydown", shortcuts);
-  }, [key, overlay, newIssue]);
-  async function update(issue: Issue, changes: Changes) {
+  }, [key, overlay, newIssue, newItem, defaultType, selectedPlan]);
+  async function saveIssues(action: () => Promise<void>) {
     if (inlineBusy) return;
     setInlineBusy(true);
     try {
-      await api(space, "update", { key: issue.key, version: issue.version, changes });
-      if (changes.assignee === "AI" && issue.assignee !== "AI" && data?.options.autoStart)
-        notice(`Assigned ${issue.key} to AI`);
-      if ("archived" in changes) notice(changes.archived ? "Issue archived" : "Issue restored");
+      await action();
     } catch (error) {
       notice(errorText(error));
     } finally {
       await refresh();
       setInlineBusy(false);
     }
+  }
+  function update(issue: Issue, changes: Changes) {
+    return saveIssues(async () => {
+      await api(space, "update", { key: issue.key, version: issue.version, changes });
+      if (changes.assignee === "AI" && issue.assignee !== "AI" && data?.options.autoStart)
+        notice(`Assigned ${issue.key} to AI`);
+      if ("archived" in changes) notice(changes.archived ? "Issue archived" : "Issue restored");
+    });
+  }
+  function archiveDone(issues: Issue[]) {
+    return saveIssues(async () => {
+      close();
+      const { archived } = await api<{ archived: number }>(space, "archive-done", {
+        issues: issues.map(({ key, version }) => ({ key, version })),
+      });
+      notice(archived === 1 ? "Issue archived" : `${archived} issues archived`);
+    });
   }
   if (!data || data.workspace !== space)
     return (
@@ -257,14 +384,12 @@ function App() {
         {offline ? "Waiting for the local server…" : "Opening workspace…"}
       </div>
     );
+  const mcpOff = desktopSession && !data.options.desktopMcp;
+  const items = [...data.plans, ...data.issues];
   function navButton(id: Page) {
     const { icon: Icon, name } = navigation[id];
     const count =
-      id === "reviews"
-        ? active.filter((i) => i.status === "In review" && !!i.reviewer).length
-        : id === "ai"
-          ? active.filter((i) => i.assignee === "AI" && !["Done", "Canceled"].includes(i.status)).length
-          : undefined;
+      id === "reviews" || id === "ai" ? items.filter((item) => inWorkView(item, id)).length : undefined;
     return (
       <button
         key={id}
@@ -280,8 +405,21 @@ function App() {
       </button>
     );
   }
+  const issueTools = (
+    <IssueViews
+      key={space + page + String(data.options.compact) + String(data.options.hideDone)}
+      issues={filtered}
+      data={data}
+      git={git}
+      page={page}
+      open={openIssue}
+      create={newIssue}
+      update={update}
+      refresh={refresh}
+      archiveDone={(issues) => setOverlay({ kind: "archiveDone", issues })}
+    />
+  );
   const newProject = () => editProject();
-  const issuePage = current !== "projects" && current !== "git";
   const mobileToggle = (
     <button aria-label="Open sidebar" className="icon mobile-toggle" onClick={() => showMobile(true)}>
       <PanelLeftOpen />
@@ -301,7 +439,7 @@ function App() {
           <aside>
             <div className="brand">
               <img src="/kestrel.svg" alt="" />
-              Kestrel
+              <span className="brand-name">Kestrel</span>
               <button
                 aria-label="Collapse sidebar"
                 className="icon push"
@@ -323,12 +461,6 @@ function App() {
                   <span className={`workspace-icon ${space}`}>
                     {currentSpace?.logo ? (
                       <img className="workspace-logo" src={currentSpace.logo} alt="" />
-                    ) : space === "hld" ? (
-                      <span className="monogram">
-                        <i />
-                        <i />
-                        <i />
-                      </span>
                     ) : (
                       <UserRound size={15} />
                     )}
@@ -379,11 +511,13 @@ function App() {
                   <kbd>K</kbd>
                 </span>
               </button>
+              {navButton("home")}
               {navButton("mine")}
               {navButton("ai")}
               {navButton("reviews")}
               <div className="navhead">Workspace</div>
               {navButton("issues")}
+              {(Object.keys(collections) as (keyof typeof collections)[]).map(navButton)}
               {navButton("projects")}
               {navButton("git")}
               {navButton("archive")}
@@ -413,23 +547,30 @@ function App() {
               )}
             </nav>
             <div className="aside-bottom">
-              <button className="navitem" onClick={() => preferences(true)}>
+              {navButton("tokens")}
+              <button className="navitem" onClick={() => setOverlay({ kind: "mcp" })}>
                 <PlugZap />
                 MCP server
-                <span className={`local push ${offline ? "red" : ""}`}>
+                <span className={`local push ${offline ? "red" : mcpOff ? "off" : ""}`}>
                   <i />
-                  {offline ? "Offline" : "Local"}
+                  {offline ? "Offline" : mcpOff ? "Off" : "Local"}
                 </span>
               </button>
-              <button className="navitem" onClick={() => preferences()}>
+              <button className="navitem" onClick={() => setOverlay({ kind: "settings" })}>
                 <Settings />
                 Settings
               </button>
             </div>
-            <button className="profile" onClick={() => preferences()}>
+            <button
+              className="profile"
+              aria-label={`Edit profile for ${data.name}`}
+              aria-haspopup="dialog"
+              title="Edit profile"
+              onClick={() => setOverlay({ kind: "profile" })}
+            >
               <Avatar who="Me" />
               <span className="truncate">{data.name}</span>
-              <Ellipsis className="push" size={17} />
+              <Pencil className="push" size={15} />
             </button>
           </aside>
           <main>
@@ -465,58 +606,58 @@ function App() {
                 </button>
               )}
               <div className="push" />
-              {data.alerts?.length > 0 && (
-                <Popup
-                  label="Notifications"
-                  align="right"
-                  className="control notifications"
-                  trigger={
-                    <>
-                      <Bell />
-                      {data.alerts.length}
-                    </>
-                  }
+              <Notifications data={data} refresh={refresh} busy={!!overlay || !!key || mobile} />
+              {current === "tokens" && <UsagePeriod days={usageDays} setDays={setUsageDays} />}
+              {current === "projects" && (
+                <button
+                  className="control header-secondary"
+                  aria-label="Create project"
+                  title="New project"
+                  onClick={newProject}
                 >
-                  {(hide) => (
-                    <>
-                      <small>Reviewer notifications</small>
-                      {data.alerts.map((a) => (
-                        <button
-                          key={a.id}
-                          onClick={async () => {
-                            hide();
-                            await api(space, "read-alert", { id: a.id });
-                            go(a.workspace, "reviews", a.key);
-                            refresh();
-                          }}
-                        >
-                          {a.message}
-                        </button>
-                      ))}
-                    </>
-                  )}
-                </Popup>
-              )}
-              {current === "projects" ? (
-                <button className="primary" onClick={newProject}>
                   <Plus />
-                  New project
+                  <span>New project</span>
                 </button>
-              ) : current === "git" ? (
-                <button className="control" onClick={() => go(space, "projects")}>
-                  Manage repositories
+              )}
+              {current === "git" && (
+                <button
+                  className="control header-secondary"
+                  aria-label="Manage repositories"
+                  title="Manage repositories"
+                  onClick={() => go(space, "projects")}
+                >
+                  <span>Manage repositories</span>
                   <ChevronRight />
                 </button>
-              ) : (
-                current !== "archive" && (
-                  <button className="primary" onClick={() => newIssue()}>
-                    <Plus />
-                    New issue<kbd>C</kbd>
-                  </button>
-                )
               )}
+              <NewItem type={defaultType} create={newItem} />
             </div>
-            {current === "projects" ? (
+            {current === "home" || collection || workView ? (
+              <Home
+                collection={collection}
+                view={tab}
+                setView={(view) => selectTab({ scope: scopeKey, view })}
+                workView={workView}
+                issueTools={issueTools}
+                project={scope}
+                filterProject={(value) => setProjectFilters((old) => ({ ...old, [scopeKey]: value }))}
+                key={scopeKey}
+                data={data}
+                create={newPlan}
+                createIssue={(project) => newIssue({ project })}
+                openPlan={openPlan}
+                openIssue={openIssue}
+                refresh={refresh}
+              />
+            ) : current === "tokens" ? (
+              <Tokens
+                key={space}
+                data={data}
+                days={usageDays}
+                open={openIssue}
+                manage={() => go(space, "projects")}
+              />
+            ) : current === "projects" ? (
               <Projects
                 complete={async () => {
                   await refresh();
@@ -537,21 +678,21 @@ function App() {
                 edit={editProject}
               />
             ) : (
-              <IssueViews
-                key={space + page + String(data.options.compact) + String(data.options.hideDone)}
-                issues={filtered}
-                data={data}
-                git={git}
-                page={page}
-                open={openIssue}
-                create={newIssue}
-                update={update}
-              />
+              issueTools
             )}
           </main>
           {key &&
             !overlay &&
-            (selected ? (
+            (selectedPlan ? (
+              <PlanEditor
+                key={selectedPlan.id}
+                existing={selectedPlan}
+                data={data}
+                close={() => go(space, page)}
+                refresh={refresh}
+                openIssue={openIssue}
+              />
+            ) : selected ? (
               <IssueDetail
                 key={selected.key}
                 issue={selected}
@@ -566,7 +707,7 @@ function App() {
               />
             ) : (
               <div className="missing">
-                Issue unavailable{" "}
+                {key.startsWith("plan-") ? "Plan" : "Issue"} unavailable{" "}
                 <button className="control" onClick={() => go(space, page)}>
                   Back
                 </button>
@@ -582,15 +723,37 @@ function App() {
               }}
             />
           )}
-          {overlay?.kind === "create" && (
-            <Editor
-              data={data}
-              initial={overlay.initial}
+          {overlay?.kind === "archiveDone" && (
+            <Modal
+              title={`Archive ${overlay.issues.length} Done ${overlay.issues.length === 1 ? "issue" : "issues"}?`}
               close={close}
-              complete={async (i) => {
-                await refresh();
-                openIssue(i.key);
-              }}
+              footer={
+                <>
+                  <button className="control push" onClick={close}>
+                    Cancel
+                  </button>
+                  <button
+                    className="primary"
+                    disabled={inlineBusy}
+                    onClick={() => archiveDone(overlay.issues)}
+                  >
+                    Archive all
+                  </button>
+                </>
+              }
+            >
+              <p>You can restore issues from Archive at any time.</p>
+            </Modal>
+          )}
+          {(overlay?.kind === "plan" || overlay?.kind === "create") && (
+            <CreateItem
+              data={data}
+              initial={overlay}
+              defaults={issueDefaults()}
+              close={close}
+              refresh={refresh}
+              openIssue={openIssue}
+              remember={remember}
             />
           )}
           {overlay?.kind === "project" && (
@@ -611,6 +774,8 @@ function App() {
             <CommandMenu
               data={data}
               open={openIssue}
+              openPlan={openPlan}
+              newPlan={() => newPlan()}
               create={() => newIssue()}
               close={close}
               project={(p) => {
@@ -619,6 +784,7 @@ function App() {
               }}
             />
           )}
+          {overlay?.kind === "profile" && <Profile data={data} refresh={refresh} close={close} />}
           {(overlay?.kind === "settings" || overlay?.kind === "mcp") && (
             <Preferences data={data} mcp={overlay.kind === "mcp"} refresh={refresh} close={close} />
           )}
@@ -633,4 +799,13 @@ function App() {
   );
 }
 const root = document.querySelector("#root");
-if (root) createRoot(root).render(<App />);
+if (root)
+  createRoot(root).render(
+    desktopSession ? (
+      <Onboarding>
+        <App />
+      </Onboarding>
+    ) : (
+      <App />
+    ),
+  );

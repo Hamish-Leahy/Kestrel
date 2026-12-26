@@ -30,7 +30,9 @@ import {
   statuses,
 } from "../shared/model";
 import { Dropdown } from "./dropdown";
+import { useIssueSelection } from "./issue-selection";
 import {
+  AgentStatus,
   Avatar,
   Choice,
   Empty,
@@ -50,6 +52,8 @@ type Props = {
   open: (key: string) => void;
   create: (initial?: Partial<Draft>) => void;
   update: (i: Issue, v: Changes) => void;
+  refresh: () => Promise<void>;
+  archiveDone: (issues: Issue[]) => void;
 };
 type Group = "Status" | "Priority" | "Project" | "Assignee" | "None";
 type Sort = "Priority" | "Updated" | "Due date" | "Title" | "Created";
@@ -64,7 +68,17 @@ const labels: Record<Field, string> = {
   label: "Label",
 };
 
-export function IssueViews({ issues, data, page, git, open, create, update }: Props) {
+export function IssueViews({
+  issues,
+  data,
+  page,
+  git,
+  open,
+  create,
+  update,
+  refresh,
+  archiveDone,
+}: Props) {
   const archive = page === "archive";
   const [board, setBoard] = useState(
     !archive && localStorage.getItem(`view-${data.workspace}`) === "board",
@@ -72,7 +86,7 @@ export function IssueViews({ issues, data, page, git, open, create, update }: Pr
   const [group, setGroup] = useState<Group>("Status");
   const [sort, setSort] = useState<Sort>("Created");
   const [filters, setFilters] = useState<Partial<Record<Field, string>>>({});
-  const [hideDone, setHideDone] = useState(data.options.hideDone);
+  const [hideDone, setHideDone] = useState(!archive && data.options.hideDone);
   const [compact, setCompact] = useState(data.options.compact);
   const [collapsed, setCollapsed] = useState<string[]>([]);
   const [limits, setLimits] = useState<Record<string, number>>({});
@@ -102,6 +116,8 @@ export function IssueViews({ issues, data, page, git, open, create, update }: Pr
     return b.created.localeCompare(a.created) || a.key.localeCompare(b.key);
   });
   const activeGroup = board ? "Status" : group;
+  const selection = useIssueSelection(sorted, data.workspace, archive, refresh);
+  const selectable = page === "issues" || archive;
   const keys: readonly string[] =
     activeGroup === "Status"
       ? statuses
@@ -145,17 +161,24 @@ export function IssueViews({ issues, data, page, git, open, create, update }: Pr
   }
   const refs = git.flatMap((r) => r.refs);
   function row(i: Issue) {
+    const checkbox = selectable && selection.checkbox([i], `Select ${i.key}`);
     const linked = refs.filter((r) => r.keys.includes(i.key));
     const blocked =
       !!i.blockedBy && data.issues.some((item) => item.key === i.blockedBy && !closed(item));
+    const session =
+      i.sessionStatus === "Waiting for input"
+        ? i.sessionStatus
+        : i.prStatus === "Waiting"
+          ? "Merge pending"
+          : i.prStatus ||
+            (blocked && i.jobStatus === "Queued" ? "Blocked" : i.sessionStatus || i.jobStatus) ||
+            (i.agent && "MCP claimed");
     const meta = (
       <>
-        {i.assignee === "AI" && (i.sessionStatus || i.jobStatus) && (
-          <span className="session-indicator" title={i.jobError || i.reviewer || "T3 Code"}>
-            {i.prStatus === "Waiting" ? "Merge pending" : i.prStatus || i.sessionStatus || i.jobStatus}
-          </span>
+        {i.assignee === "AI" && session && (
+          <AgentStatus state={session} title={i.jobError || i.prMessage || i.agent || i.reviewer} />
         )}
-        {blocked && <LockKeyhole size={14} className="danger-text" />}
+        {blocked && session !== "Blocked" && <LockKeyhole size={14} className="danger-text" />}
         {i.parent && <CornerDownRight size={14} />}
         {linked.length > 0 && (
           <span title="Linked Git activity">
@@ -298,6 +321,7 @@ export function IssueViews({ issues, data, page, git, open, create, update }: Pr
           }}
         >
           <div className="card-top">
+            {checkbox}
             {priority}
             {id}
             <GripVertical className="push muted" size={15} />
@@ -317,6 +341,7 @@ export function IssueViews({ issues, data, page, git, open, create, update }: Pr
       );
     return (
       <div className="issue-row" key={i.key}>
+        {checkbox}
         {priority}
         {id}
         {activeGroup !== "Status" && status}
@@ -478,6 +503,7 @@ export function IssueViews({ issues, data, page, git, open, create, update }: Pr
             : "Agents can claim unblocked Todo issues assigned to AI. Examples are skipped."}
         </div>
       )}
+      {selectable && selection.bar}
       {filtered.length || board ? (
         <div className={board ? "board" : `issue-list ${compact ? "compact" : ""}`}>
           {groups.map(({ value, items, icon, title }) => {
@@ -506,9 +532,10 @@ export function IssueViews({ issues, data, page, git, open, create, update }: Pr
                 }}
               >
                 <div className="group-head">
+                  {selectable && items.length > 0 && selection.checkbox(items, `Select all in ${title}`)}
                   {!board && (
                     <button
-                      className="icon"
+                      className="icon collapse-group"
                       onClick={toggle}
                       aria-label={(hidden ? "Expand " : "Collapse ") + value}
                     >
@@ -523,6 +550,20 @@ export function IssueViews({ issues, data, page, git, open, create, update }: Pr
                       <Plus />
                     </button>
                   )}
+                  {page === "issues" &&
+                    !selection.active &&
+                    !board &&
+                    activeGroup === "Status" &&
+                    value === "Done" && (
+                      <button
+                        className="text-button"
+                        aria-haspopup="dialog"
+                        onClick={() => archiveDone(items)}
+                      >
+                        <Archive size={15} />
+                        Archive all
+                      </button>
+                    )}
                 </div>
                 {!hidden && items.slice(0, limits[value] ?? 75).map(row)}
                 {!hidden && items.length > (limits[value] ?? 75) && (

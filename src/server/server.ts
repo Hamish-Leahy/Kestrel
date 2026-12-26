@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { extname, join } from "node:path";
@@ -6,8 +7,13 @@ import {
   approval,
   comment,
   createIssue,
+  deconflict,
+  defaultWorkspace,
   diffRequest,
+  displayName,
+  issueBatch,
   issueKey,
+  itemType,
   preferences,
   project,
   projectKey,
@@ -15,49 +21,68 @@ import {
   updateIssue,
   workspace,
 } from "../shared/model";
+import { Desktop } from "./desktop";
 import { discovery } from "./discovery";
+import { documentDraft } from "./documentation";
 import { extractKeys, linkedDiff, repoLogos, repoRoot, repositories } from "./git";
 import { Reviews } from "./reviews";
-import { home, openDatabase, snapshot } from "./storage";
+import { stopIssues } from "./stop";
+import { type Database, desktop, home, openDatabase, snapshot } from "./storage";
 import { Synchronizer } from "./sync";
-import { checkSession, checkSessions, initSessions, launch, session, startAssigned } from "./t3";
+import {
+  checkSession,
+  checkSessions,
+  initSessions,
+  launch,
+  session,
+  startAssigned,
+  t3Endpoint,
+} from "./t3";
+import { T3Access } from "./t3-access";
 import { Problem, Tracker } from "./tracker";
 import { removeWorktree, worktrees } from "./worktrees";
 
 process.umask(0o077);
-const db = openDatabase();
-initSessions(db);
-const syncer = new Synchronizer(db);
-const reviews = new Reviews(db);
-const pollReviews = () =>
-  void reviews.poll().catch((error) => console.error("PR sync failed", error.message));
-const runJobs = () => {
-  void startAssigned(db).catch((error) => console.error("Assignment dispatch failed", error.message));
-};
+const app = desktop ? new Desktop() : undefined;
+const token = app ? randomBytes(32).toString("base64url") : undefined;
+if (app) await app.listen();
+let services = app ? undefined : start(openDatabase());
 
-if (process.env.KESTREL_DEV !== "1") {
-  db.exec(
-    "UPDATE ai_jobs SET status='Queued' WHERE status='Starting' AND NOT EXISTS(SELECT 1 FROM resolution_sessions s WHERE s.key=ai_jobs.key)",
-  );
-  setTimeout(runJobs, 900).unref();
-  setInterval(runJobs, 10000).unref();
-  setInterval(() => void checkSessions(db), 30000).unref();
-  setTimeout(() => void checkSessions(db), 1500).unref();
-  setTimeout(pollReviews, 2500).unref();
-  setInterval(pollReviews, 30000).unref();
-  const scheduled = () => {
-    const o = new Tracker(db, "hld").options();
-    if (
-      (o.autoConnect || o.github) &&
-      (!syncer.report.checked || Date.now() - Date.parse(syncer.report.checked) >= o.interval * 60000)
-    )
-      void syncer.sync();
+function start(db: Database) {
+  initSessions(db);
+  const syncer = new Synchronizer(db);
+  const reviews = new Reviews(db);
+  const pollReviews = () =>
+    void reviews.poll().catch((error) => console.error("PR sync failed", error.message));
+  const runJobs = () => {
+    void startAssigned(db).catch((error) => console.error("Assignment dispatch failed", error.message));
   };
-  setTimeout(scheduled, 1200).unref();
-  setInterval(scheduled, 30000).unref();
+
+  if (process.env.KESTREL_DEV !== "1") {
+    db.exec(
+      "UPDATE ai_jobs SET status='Queued' WHERE status='Starting' AND NOT EXISTS(SELECT 1 FROM resolution_sessions s WHERE s.key=ai_jobs.key)",
+    );
+    setTimeout(runJobs, 900).unref();
+    setInterval(runJobs, 10000).unref();
+    setInterval(() => void checkSessions(db), 30000).unref();
+    setTimeout(() => void checkSessions(db), 1500).unref();
+    setTimeout(pollReviews, 2500).unref();
+    setInterval(pollReviews, 30000).unref();
+    const scheduled = () => {
+      const o = new Tracker(db, defaultWorkspace).options();
+      if (
+        (o.autoConnect || o.github) &&
+        (!syncer.report.checked || Date.now() - Date.parse(syncer.report.checked) >= o.interval * 60000)
+      )
+        void syncer.sync();
+    };
+    setTimeout(scheduled, 1200).unref();
+    setInterval(scheduled, 30000).unref();
+  }
+  return { db, runJobs, syncer, reviews, pollReviews };
 }
-const port = Number(process.env.KESTREL_PORT || 4317);
-const origins = new Set(["127.0.0.1", "localhost"].map((h) => `${h}:${port}`));
+let t3Access: T3Access;
+const origins = new Set<string>();
 if (process.env.KESTREL_DEV === "1") origins.add("127.0.0.1:5173");
 const mime: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -88,16 +113,39 @@ async function body(req: IncomingMessage) {
 }
 async function dispatch(req: IncomingMessage, url: URL) {
   const path = url.pathname;
-  if (path === "/api/health" && req.method === "GET") return { service: "kestrel", version: 1 };
+  if (path === "/api/health" && req.method === "GET")
+    return { service: "kestrel", version: 1, installation: process.env.KESTREL_INSTALLATION };
+  if (app && req.headers["x-kestrel-session"] !== token)
+    throw new Problem("Open this workspace from Kestrel.", 403);
+  if (app && path === "/api/setup") {
+    if (req.method === "GET") return app.state();
+    if (req.method === "POST") {
+      const state = app.apply(await body(req));
+      const ready = app.ready();
+      if (!services && ready) services = start(ready);
+      return state;
+    }
+  }
+  if (!services) throw new Problem("Unlock Kestrel and finish setup first.", 423);
+  const { db, syncer, reviews, pollReviews, runJobs } = services;
   const service = new Tracker(db, workspace.parse(url.searchParams.get("workspace")));
   if (req.method === "GET") {
     switch (path) {
-      case "/api/session":
-        return session(service, issueKey.parse(url.searchParams.get("key"))) ?? null;
+      case "/api/session": {
+        const issue = service.get(issueKey.parse(url.searchParams.get("key")));
+        return session(service, issue.resolvingKey || issue.key) ?? null;
+      }
       case "/api/sync":
         return syncer.report;
       case "/api/state":
         return service.state();
+      case "/api/usage":
+        return service.usage({
+          project: url.searchParams.get("project") ?? undefined,
+          days: url.searchParams.has("days") ? Number(url.searchParams.get("days")) : undefined,
+        });
+      case "/api/plan":
+        return service.plan(Number(url.searchParams.get("id")));
       case "/api/revision":
         return service.settings();
       case "/api/issue":
@@ -111,7 +159,7 @@ async function dispatch(req: IncomingMessage, url: URL) {
       case "/api/config":
         return {
           mcpServers: {
-            kestrel: {
+            kestrel: app?.config ?? {
               command: process.env.KESTREL_NODE || process.execPath,
               args: [
                 join(
@@ -141,6 +189,8 @@ async function dispatch(req: IncomingMessage, url: URL) {
       }
       case "/api/review":
         return reviews.approve(service, approval.parse(input));
+      case "/api/deconflict":
+        return reviews.deconflict(service, deconflict.parse(input));
       case "/api/pause-merge":
         return reviews.pause(service, issueKey.parse(input.key));
       case "/api/resolve": {
@@ -155,15 +205,29 @@ async function dispatch(req: IncomingMessage, url: URL) {
         pollReviews();
         await checkSessions(db, service.space);
         return { ok: true };
-      case "/api/read-alert": {
-        const id = z.number().int().positive().parse(input.id);
-        db.prepare("UPDATE alerts SET seen=1 WHERE id=?").run(id);
-        service.touch();
-        return { ok: true };
+      case "/api/read-alert":
+        return service.readAlert(input);
+      case "/api/create-plan": {
+        const { generated, ...draft } = input;
+        return service.createPlan(draft, generated === true);
       }
+      case "/api/document-draft":
+        return documentDraft(service, z.strictObject({ project: projectKey }).parse(input).project);
+      case "/api/item-type":
+        return service.rememberItemType(z.strictObject({ type: itemType }).parse(input).type);
+      case "/api/update-plan": {
+        const { generated, ...edit } = input;
+        return service.updatePlan(edit, generated === true);
+      }
+      case "/api/review-plan":
+        return service.reviewPlan(input);
+      case "/api/promote-plan":
+        return service.promotePlan(input);
+      case "/api/search-plans":
+        return service.searchPlans(input);
       case "/api/settings": {
         const { name, info, options } = z
-          .object({ name: z.string().trim().min(1).max(60), info: spaceInfo, options: preferences })
+          .object({ name: displayName, info: spaceInfo, options: preferences })
           .parse(input);
         return service.configure(name, info, options);
       }
@@ -217,6 +281,15 @@ async function dispatch(req: IncomingMessage, url: URL) {
         runJobs();
         return i;
       }
+      case "/api/archive-done":
+        return service.archiveDone(input);
+      case "/api/issue-batch": {
+        const batch = issueBatch.parse(input);
+        if (batch.action === "stop")
+          return stopIssues(service, batch.issues, async () => t3Access.connect(await t3Endpoint()));
+        if (batch.action === "delete") await snapshot(db);
+        return service.batchIssues(batch);
+      }
       case "/api/comment":
         return service.comment(comment.parse(input));
       case "/api/import": {
@@ -250,7 +323,7 @@ async function dispatch(req: IncomingMessage, url: URL) {
         return { ok: true };
       }
       case "/api/profile":
-        service.rename(z.string().trim().min(1).max(60).parse(input.name));
+        service.rename(displayName.parse(input.name));
         return { ok: true };
       case "/api/backup":
         return { path: await snapshot(db) };
@@ -277,6 +350,11 @@ const server = createServer(async (req, res) => {
     )
       throw new Problem("Local requests only", 403);
     const url = new URL(req.url ?? "/", `http://${host}`);
+    if (url.pathname === "/api/t3-callback" && req.method === "GET") {
+      await t3Access.finish(url.searchParams);
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+      return res.end("T3 Code connected. Return to Kestrel and click Force stop again.");
+    }
     if (url.pathname.startsWith("/api/")) return send(res, await dispatch(req, url));
     const file = url.pathname === "/" ? "/index.html" : url.pathname;
     const type = mime[extname(file)];
@@ -297,5 +375,27 @@ const server = createServer(async (req, res) => {
     send(res, { error: "Local operation failed. Check the Kestrel server log." }, 500);
   }
 });
-server.listen(port, "127.0.0.1", () => console.log(`Kestrel listening at http://127.0.0.1:${port}`));
-for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => server.close(() => db.close()));
+server.listen(app ? 0 : Number(process.env.KESTREL_PORT || 4317), "127.0.0.1", () => {
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("No local port");
+  const { port } = address;
+  t3Access = new T3Access(port);
+  for (const host of ["127.0.0.1", "localhost"]) origins.add(`${host}:${port}`);
+  const url = `http://127.0.0.1:${port}/`;
+  // The app owns stdin and receives a single launch URL over a private pipe.
+  if (app) process.stdout.write(`${url}#desktop=${token}\n`);
+  else console.log(`Kestrel listening at ${url}`);
+});
+
+function stop() {
+  if (app) {
+    // No client can keep the unlocked database alive after the native window closes.
+    server.close();
+    server.closeAllConnections();
+    app.close();
+    process.exit(0);
+  }
+  server.close(() => services?.db.close());
+}
+if (app) process.stdin.resume().once("end", stop);
+for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, stop);

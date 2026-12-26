@@ -5,9 +5,14 @@
   <key>CFBundleName</key><string>Kestrel</string>
   <key>CFBundleExecutable</key><string>Kestrel</string>
   <key>CFBundleIconFile</key><string>Kestrel.icns</string>
-  <key>CFBundleShortVersionString</key><string>1.0.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>1.0.2</string>
+  <key>CFBundleVersion</key><string>3</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSDesktopFolderUsageDescription</key><string>Kestrel needs access to find Git repositories and read project files in your selected Desktop folders.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>Kestrel needs access to read Git repositories you choose in Documents.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>Kestrel needs access to read Git repositories you choose in Downloads.</string>
+  <key>NSRemovableVolumesUsageDescription</key><string>Kestrel needs access to read projects you choose on an external drive.</string>
+  <key>NSNetworkVolumesUsageDescription</key><string>Kestrel needs access to read projects you choose on a network drive.</string>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict></plist>

@@ -1,19 +1,91 @@
-import { Bot, CircleUserRound, Database, GitBranch, ListTodo, Palette, RefreshCw } from "lucide-react";
+import { Bot, Building2, Database, GitBranch, ListTodo, Palette, RefreshCw } from "lucide-react";
 import { useContext, useEffect, useState } from "react";
 import {
   assignees,
   type Options,
   priorities,
+  providers,
   type State,
   type SyncReport,
   statuses,
 } from "../shared/model";
+import { ChooseFolder } from "./discovery";
 import { Dropdown } from "./dropdown";
 import { LogoPicker } from "./logos";
-import { api, errorText, Notice, timestamp } from "./ui";
+import { api, errorText, initials, Modal, Notice, timestamp } from "./ui";
+
+type SettingsProps = {
+  data: State;
+  close: () => void;
+  refresh: () => Promise<void>;
+};
+
+export function Profile({ data, close, refresh }: SettingsProps) {
+  const [name, setName] = useState(data.name);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const notice = useContext(Notice);
+  const trimmed = name.trim();
+  const canSave = !busy && trimmed !== "" && trimmed !== data.name;
+
+  async function save() {
+    if (!canSave) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api(data.workspace, "profile", { name: trimmed });
+      await refresh();
+      close();
+      notice("Profile saved");
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal
+      title={
+        <>
+          <span className="avatar me" aria-hidden="true">
+            {initials(trimmed || data.name)}
+          </span>
+          My profile
+        </>
+      }
+      close={close}
+      footer={
+        <>
+          <button className="control push" onClick={close}>
+            Cancel
+          </button>
+          <button className="primary" type="submit" form="profile-form" disabled={!canSave}>
+            Save changes
+          </button>
+        </>
+      }
+    >
+      <form
+        id="profile-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          save();
+        }}
+      >
+        <label>
+          Display name
+          <input data-focus maxLength={60} value={name} onChange={(e) => setName(e.target.value)} />
+        </label>
+        <p className="helper">Your name and initials appear across all workspaces on this Mac.</p>
+        {error && <p role="alert">{error}</p>}
+      </form>
+    </Modal>
+  );
+}
 
 const tabs = {
-  Workspace: CircleUserRound,
+  Workspace: Building2,
   Appearance: Palette,
   Issues: ListTodo,
   "Git & sync": GitBranch,
@@ -26,18 +98,13 @@ export function SettingsBody({
   close,
   refresh,
   children,
-}: {
-  data: State;
-  close: () => void;
-  refresh: () => Promise<void>;
-  children: React.ReactNode;
-}) {
+}: SettingsProps & { children: React.ReactNode }) {
   const [tab, select] = useState<Tab>("Workspace");
-  const [name, setName] = useState(data.name);
   const space = data.spaces.find((w) => w.id === data.workspace);
   const [workspace, setWorkspace] = useState(space?.name ?? "");
   const [logo, setLogo] = useState(space?.logo ?? null);
   const [values, setValues] = useState(data.options);
+  const provider = providers.find((p) => values.defaultModel.startsWith(`${p.id}/`)) ?? providers[0];
   const [folders, setFolders] = useState(data.options.roots.join("\n"));
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -60,7 +127,7 @@ export function SettingsBody({
         .map((f) => f.trim())
         .filter(Boolean);
       await api(data.workspace, "settings", {
-        name,
+        name: data.name,
         info: { name: workspace, logo },
         options: { ...values, roots },
       });
@@ -155,14 +222,7 @@ export function SettingsBody({
                 Upload a logo or choose an image tracked in a connected Git repository. Changes apply to
                 this workspace.
               </p>
-              <h3>Local profile</h3>
-              <label>
-                Display name
-                <input maxLength={60} value={name} onChange={(e) => setName(e.target.value)} />
-              </label>
-              <p>
-                Profile, appearance, issue defaults, sync and agent preferences apply across workspaces.
-              </p>
+              <p>Appearance, issue defaults, sync and agent preferences apply across workspaces.</p>
             </>
           )}
           {tab === "Appearance" && (
@@ -223,6 +283,18 @@ export function SettingsBody({
                   placeholder="~/Desktop/Code"
                 />
               </label>
+              <ChooseFolder
+                kind="discovery"
+                pick={(path) =>
+                  setFolders((old) =>
+                    [...new Set([...old.split("\n").filter(Boolean), path])].join("\n"),
+                  )
+                }
+              />
+              <p>
+                Click Allow if macOS asks for access to a folder or external drive you’ve selected. You
+                can change access in System Settings → Privacy &amp; Security → Files &amp; Folders.
+              </p>
               {toggle(
                 "autoConnect",
                 "Connect new repositories automatically",
@@ -275,15 +347,49 @@ export function SettingsBody({
           {tab === "AI agents" && (
             <>
               <h3>T3 Code</h3>
+              <div className="pair">
+                <label>
+                  Model provider
+                  <Dropdown
+                    aria-label="Model provider"
+                    value={provider.id}
+                    onChange={(e) => {
+                      const next = providers.find((p) => p.id === e.target.value);
+                      if (next) set({ defaultModel: `${next.id}/${next.models[0]}` });
+                    }}
+                  >
+                    {providers.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </Dropdown>
+                </label>
+                <label>
+                  Default model
+                  <Dropdown
+                    aria-label="Default model"
+                    value={values.defaultModel}
+                    onChange={(e) => set({ defaultModel: e.target.value })}
+                  >
+                    {provider.models.map((m) => (
+                      <option key={m} value={`${provider.id}/${m}`}>
+                        {m}
+                      </option>
+                    ))}
+                  </Dropdown>
+                </label>
+              </div>
+              <p>Choose a model available in T3 Code. You can override it in issue details.</p>
               {toggle(
                 "t3Enabled",
                 "Enable Resolve with AI",
-                "Starts a GPT-5.6 Luna session through Codex HLD when you confirm an issue. Each session uses a separate worktree.",
+                "Starts a T3 session when you confirm an issue. Each session uses a separate worktree.",
               )}
               {toggle(
                 "autoStart",
                 "Start T3 on AI assignment",
-                "Assigning an open issue to AI in Kestrel sends it to GPT-5.6 Luna. Blocked issues wait until their blockers are resolved.",
+                "Assigning an open issue to AI in Kestrel starts the selected model. Blocked issues wait until their blockers are resolved.",
               )}
               <label>
                 Additional human reviewers
@@ -294,16 +400,16 @@ export function SettingsBody({
                   onChange={(e) => set({ reviewers: e.target.value })}
                 />
               </label>
-              <p>{name} is the default reviewer. Notifications appear on this Mac in Kestrel.</p>
+              <p>{data.name} is the default reviewer. Notifications appear on this Mac in Kestrel.</p>
               <p>
                 Mark reviewed pushes the reviewed T3 changes to GitHub and opens a PR into main. Kestrel
                 waits for checks and approvals, merges the approved commit, then moves the issue to Done.
               </p>
-              {pick("effort", "Reasoning effort", ["low", "medium", "high", "xhigh", "max"])}
+              {pick("effort", "Codex reasoning effort", ["low", "medium", "high", "xhigh", "max"])}
               <h3>Local MCP access</h3>
               {toggle(
                 "aiWrites",
-                "Allow agents to update issues",
+                "Allow agents to update plans and issues",
                 "Turn off for read-only access across workspaces.",
               )}
               {toggle(

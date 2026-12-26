@@ -4,7 +4,7 @@ import { expect, test } from "@playwright/test";
 import { statuses } from "../../src/shared/model";
 
 test("list, board and custom dropdown use the same workflow", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/#/team/issues");
   await expect(page.locator(".group-head h3")).toHaveText(statuses.slice(0, -1));
   await page.getByRole("button", { name: "Board", exact: true }).click();
   await expect(page.locator(".group-head h3")).toHaveText([...statuses]);
@@ -33,6 +33,59 @@ test("list, board and custom dropdown use the same workflow", async ({ page }) =
   await expect(page.locator("dialog").getByText("Restore", { exact: true })).toBeVisible();
   await expect(page.locator("select")).toHaveCount(0);
 });
+test("Archive all targets only the filtered Done group in the All issues list", async ({
+  page,
+  request,
+}) => {
+  for (const [title, status, priority] of [
+    ["Task A", "Done", "High"],
+    ["Task B", "Done", "High"],
+    ["Outside the filter", "Done", "Low"],
+    ["Canceled task", "Canceled", "High"],
+  ]) {
+    const response = await request.post("/api/create?workspace=personal", {
+      headers: { "x-kestrel": "local" },
+      data: { title, status, priority, project: "PER", assignee: "Me" },
+    });
+    expect(response.ok()).toBeTruthy();
+  }
+  await page.goto("/#/personal/mine");
+  await page.getByRole("button", { name: "Issues", exact: true }).click();
+  const done = page.getByRole("region", { name: "Done", exact: true });
+  const archiveAll = page.getByRole("button", { name: "Archive all" });
+  await expect(done).toBeVisible();
+  await expect(archiveAll).toHaveCount(0);
+  await page.getByRole("button", { name: "All issues" }).click();
+  await page.getByRole("button", { name: "Board", exact: true }).click();
+  await expect(archiveAll).toHaveCount(0);
+  await page.getByRole("button", { name: "List", exact: true }).click();
+  await expect(archiveAll).toHaveCount(1);
+  await expect(done.getByLabel("Add issue to Done")).toBeVisible();
+  await page.getByLabel("Filter", { exact: true }).click();
+  await page.getByRole("button", { name: "Priority", exact: true }).click();
+  await page.getByRole("button", { name: "High", exact: true }).click();
+  await done.getByLabel("Collapse Done").click();
+  await done.getByText("Archive all").click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("heading")).toHaveText("Archive 2 Done issues?");
+  await dialog.getByText("Cancel").click();
+  await done.getByText("Archive all").click();
+  await dialog.getByText("Archive all").click();
+  await expect(page.getByRole("status")).toHaveText("2 issues archived");
+  await expect(done).toHaveCount(0);
+  await expect(page.getByText("Canceled task")).toBeVisible();
+  await page.reload();
+  await expect(done.locator(".issue-title")).toHaveText(["Outside the filter"]);
+  await page.getByRole("button", { name: "Archive", exact: true }).click();
+  await page.getByRole("button", { name: "Issues", exact: true }).click();
+  await expect(done.locator(".issue-title")).toHaveCount(2);
+  await expect(archiveAll).toHaveCount(0);
+  await done
+    .getByRole("button", { name: /^Restore / })
+    .first()
+    .click();
+  await expect(done.locator(".issue-title")).toHaveCount(1);
+});
 test("workspace menu, settings, logos and nested display menu", async ({ page }) => {
   await page.goto("/");
   await page.getByLabel("Switch workspace").click();
@@ -44,25 +97,33 @@ test("workspace menu, settings, logos and nested display menu", async ({ page })
   await expect(page.getByText("General", { exact: true })).toBeVisible();
   await expect(page.locator(".workspace-logo")).toHaveCount(1);
   await page.getByText("Settings", { exact: true }).click();
+  await page.getByText("AI agents", { exact: true }).click();
+  await page.getByLabel("Model provider", { exact: true }).click();
+  await page.getByRole("option", { name: "Claude Code", exact: true }).click();
+  await page.getByLabel("Default model", { exact: true }).click();
+  await page.getByRole("option", { name: "claude-sonnet-5-6" }).click();
   await page.getByText("Appearance", { exact: true }).click();
   await page.getByLabel("Theme", { exact: true }).click();
   await page.getByRole("option", { name: "Dark" }).click();
   await page.getByText("Save changes").click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "Dark");
+  const state = await (await page.request.get("/api/state?workspace=personal")).json();
+  expect(state.options.defaultModel).toBe("claudeAgent/claude-sonnet-5-6");
+  await page.getByRole("button", { name: "All issues" }).click();
   await page.getByLabel("Display", { exact: true }).click();
   await page.locator(".display-settings .dropdown").first().click();
   await page.getByRole("option", { name: "Assignee" }).click();
   await expect(page.locator(".display-settings .dropdown").first()).toHaveText("Assignee");
 });
 test("project archive, restore and confirmed bulk delete", async ({ page }) => {
-  await page.goto("/#/hld/projects");
+  await page.goto("/#/team/projects");
   const row = page.locator(".project-row").filter({ hasText: "Infrastructure" });
   await row.getByText("Archive", { exact: true }).click();
   await page.getByText("Archive project", { exact: true }).click();
   await page.getByText("Restore", { exact: true }).click();
   await page.getByText("Restore project", { exact: true }).click();
   await row.getByRole("checkbox").check();
-  await page.getByLabel("Select HLD Web").check();
+  await page.getByLabel("Select Website").check();
   await page.getByText("Delete selected").click();
   await expect(page.getByRole("button", { name: "Delete projects" })).toBeDisabled();
   await page.getByPlaceholder("DELETE 2").fill("DELETE 2");
@@ -95,13 +156,13 @@ test("MCP and HTTP use one database, with scoped writes and stale edit protectio
     expect(stale.isError).toBe(true);
     const cross = await client.callTool({
       name: "get_issue",
-      arguments: { workspace: "hld", key: issues[0].key },
+      arguments: { workspace: "team", key: issues[0].key },
     });
     expect(cross.isError).toBe(true);
   } finally {
     await client.close();
   }
-  const denied = await request.post("/api/create?workspace=hld", {
+  const denied = await request.post("/api/create?workspace=team", {
     headers: { origin: "https://example.org", "x-kestrel": "local" },
     data: { title: "Cross site", project: "KES" },
   });
@@ -109,9 +170,12 @@ test("MCP and HTTP use one database, with scoped writes and stale edit protectio
 });
 test("narrow layout supports search and opening a result", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto("/");
+  await page.goto("/#/team/home");
   await page.getByLabel("Open sidebar").click();
-  await page.locator("nav").getByText("Search").click();
+  await page
+    .getByRole("navigation")
+    .getByRole("button", { name: /^Search\b/ })
+    .click();
   await page.getByLabel("Search issues").fill("Keyboard shortcuts");
   await page.keyboard.press("Enter");
   await expect(page.locator(".drawer h1")).toContainText("keyboard shortcuts");
@@ -122,7 +186,7 @@ test("Mark reviewed previews the exact PR and keeps In review until merge confir
   page,
   request,
 }) => {
-  const { issues } = await (await request.get("/api/state?workspace=hld")).json();
+  const { issues } = await (await request.get("/api/state?workspace=team")).json();
   const key = issues[0].key;
   let stage = "ready";
   const branch = "kestrel/test-1-abcdef12";
@@ -175,7 +239,7 @@ test("Mark reviewed previews the exact PR and keeps In review until merge confir
     stage = "waiting";
     await route.fulfill({ json: item() });
   });
-  await page.goto(`/#/hld/reviews/${key}`);
+  await page.goto(`/#/team/reviews/${key}`);
   const panel = page.getByRole("region", { name: "Pull request" });
   await panel.getByText("1 file changed").click();
   await expect(panel).toContainText("fix.ts");
@@ -207,7 +271,11 @@ test("the sidebar avatar edits the local profile separately from Settings", asyn
   await expect(name).toHaveValue("Local Tester");
   await name.fill("   ");
   await expect(save).toBeDisabled();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await profile.click();
+  await expect(name).toHaveValue("Local Tester");
   await name.fill("Alex Rivera");
+  await expect(dialog.locator(".avatar")).toHaveText("AR");
   await save.click();
   await expect(profile).toContainText("Alex Rivera");
   await expect(profile.locator(".avatar")).toHaveText("AR");
@@ -217,16 +285,21 @@ test("the sidebar avatar edits the local profile separately from Settings", asyn
   await expect(name).toHaveCount(0);
   await save.click();
   await expect(dialog).toHaveCount(0);
+  await page.setViewportSize({ width: 390, height: 844 });
   await page.reload();
+  await page.getByLabel("Open sidebar").click();
   await profile.click();
   await expect(name).toHaveValue("Alex Rivera");
+  await name.fill("Local Tester");
+  await name.press("Enter");
+  await expect(profile).toContainText("Local Tester");
 });
 
 test("linked diffs highlight code and persist inline comments on the correct side", async ({
   page,
   request,
 }) => {
-  const { issues } = await (await request.get("/api/state?workspace=hld")).json();
+  const { issues } = await (await request.get("/api/state?workspace=team")).json();
   const { key, project } = issues[0];
   const id = "a".repeat(40);
   await page.route("**/api/git?*", (route) =>
@@ -246,7 +319,7 @@ test("linked diffs highlight code and persist inline comments on the correct sid
       },
     }),
   );
-  await page.goto(`/#/hld/issues/${key}`);
+  await page.goto(`/#/team/issues/${key}`);
   const open = page.getByRole("button", { name: "View diff" });
   await open.click();
   const viewer = page.locator(".diff-view");
@@ -260,8 +333,9 @@ test("linked diffs highlight code and persist inline comments on the correct sid
   await expect(viewer.getByLabel("Changed file")).toHaveText("other.ts");
   await expect(viewer.locator(".diff-note")).toHaveCount(0);
   await viewer.getByLabel("Close", { exact: true }).click();
-  await expect(page.locator(".event.comment").last()).toContainText("example.ts · old 4");
-  await expect(page.locator(".event.comment").last()).not.toContainText("/diff/");
+  // Activity lists the newest event first.
+  await expect(page.locator(".event.comment").first()).toContainText("example.ts · old 4");
+  await expect(page.locator(".event.comment").first()).not.toContainText("/diff/");
   await page.reload();
   await open.click();
   await expect(viewer.locator('[data-sign="-"] + .diff-note')).toContainText("Check this value");

@@ -1,0 +1,16 @@
+Install Kestrel on your Mac
+
+1. Drag Kestrel to Applications. Eject the installer, then open Kestrel from Applications.
+
+2. If macOS says it cannot verify the developer or check Kestrel for malware, first confirm you trust the source and the download is intact. After trying to open Kestrel, go to System Settings → Privacy & Security. Under Security, find Kestrel, click Open Anyway and confirm.
+
+   Stop if macOS reports detected malware, says the app will damage your computer, or says it has been damaged. Do not override those warnings.
+
+3. Set your password and keep a copy in a safe place. Your first workspace and project are both named Personal.
+
+4. When you connect a repository or external drive, click Allow only for the folder or drive you chose. To change a previous choice, go to System Settings → Privacy & Security → Files & Folders → Kestrel. Enable the location, then return to Projects and click Rescan.
+
+5. AI connections are optional. In MCP server, turn on Allow local MCP access only for clients you trust. They can read all workspaces while Kestrel is unlocked.
+
+Apple’s guide to opening downloaded apps
+https://support.apple.com/102445

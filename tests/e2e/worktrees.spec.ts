@@ -28,13 +28,13 @@ test("Git activity lets a user inspect, cancel and confirm worktree removal", as
     git("init", "-qb", "main");
     git("commit", "-qm", "Initial", "--allow-empty");
     git("worktree", "add", "-qb", "feature", linked);
-    const response = await request.post("/api/projects?workspace=hld", {
+    const response = await request.post("/api/projects?workspace=team", {
       headers: { "x-kestrel": "local" },
       data: { edit: false, name: "Trees", key: "TREE", path: root, icon: "code" },
     });
     expect(response.ok()).toBeTruthy();
     await page.clock.setFixedTime(Date.now() + 31 * 86400000);
-    await page.goto("/#/hld/git");
+    await page.goto("/#/team/git");
     await page.getByRole("button", { name: "Worktrees", exact: true }).click();
     const rows = page.locator(".worktree-row");
     await expect(rows.filter({ hasText: "feature" })).toContainText("Possibly abandoned");

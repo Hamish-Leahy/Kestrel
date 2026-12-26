@@ -1,0 +1,9 @@
+interface:
+  display_name: "Kestrel Work Queue"
+  short_description: "Claim eligible AI work and hand it back for review"
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "kestrel"
+      description: "Local Kestrel issue tracker"
+      transport: "stdio"

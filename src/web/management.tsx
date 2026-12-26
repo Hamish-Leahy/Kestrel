@@ -137,8 +137,8 @@ export function ProjectActions({
           ) : (
             <p>
               {archived
-                ? "Return this project and its issues to the workspace."
-                : "Hide the project and all its issues, and pause repository sync. Restore it from Archived projects at any time."}
+                ? "Return this project and its contents to the workspace. Individually archived items stay in Archive."
+                : "Move this project and its contents to Archive and pause repository sync. You can restore it at any time."}
             </p>
           )}
           {error && <p role="alert">{error}</p>}
@@ -198,5 +198,42 @@ export function NewWorkspace({
         {error && <p role="alert">{error}</p>}
       </form>
     </Modal>
+  );
+}
+
+export function ArchivedProjects({
+  data,
+  projects,
+  refresh,
+  expanded,
+}: {
+  data: State;
+  projects: { project: Project; items: State["archivedProjectItems"] }[];
+  refresh: () => Promise<void>;
+  expanded: boolean;
+}) {
+  return (
+    <section className="archive-projects" aria-label="Archived projects">
+      <h2>Archived projects</h2>
+      {projects.map(({ project, items }) => (
+        <div key={project.key} className="archive-project">
+          <details open={expanded}>
+            <summary>
+              <span className="truncate">{project.name}</span>
+              <small>{project.key}</small>
+              <span className="badge">{items.length}</span>
+            </summary>
+            <p>Restore this project to open its contents. Items archived separately stay in Archive.</p>
+            {items.map((item, i) => (
+              <div key={item.key ?? `${item.kind}-${i}`} className="archive-content">
+                <small>{item.key ?? item.kind}</small>
+                <span>{item.title}</span>
+              </div>
+            ))}
+          </details>
+          <ProjectActions archived p={project} data={data} complete={refresh} />
+        </div>
+      ))}
+    </section>
   );
 }

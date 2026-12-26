@@ -1,8 +1,41 @@
 import { FolderGit2, RefreshCw, Search } from "lucide-react";
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { Discovery, State } from "../shared/model";
+import { folderPicker } from "./desktop";
 import { Dropdown } from "./dropdown";
 import { api, errorText, Notice } from "./ui";
+
+export function ChooseFolder({
+  kind,
+  pick,
+}: {
+  kind: "repository" | "discovery";
+  pick: (path: string) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const notice = useContext(Notice);
+  if (!folderPicker) return null;
+  async function choose() {
+    setBusy(true);
+    try {
+      const path = await folderPicker?.postMessage(kind);
+      if (path) {
+        if (/[\r\n]/.test(path)) return notice("Choose a folder without a line break in its path.");
+        pick(path);
+      }
+    } catch {
+      notice("Couldn’t open the folder picker. Try again or enter the path.");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <button className="control choose-folder" type="button" disabled={busy} onClick={choose}>
+      <FolderGit2 />
+      {kind === "repository" ? "Choose repository…" : "Add folder…"}
+    </button>
+  );
+}
 
 function useDiscovery(data: State) {
   const [result, setResult] = useState<Discovery>();
@@ -122,6 +155,14 @@ export function DiscoveredRepos({ data, complete }: { data: State; complete: () 
         open. Add repositories to {workspace} to track Git activity and share it with MCP clients.
       </p>
       {error && <p role="alert">{error}</p>}
+      {folderPicker && (
+        <p className="helper">
+          When macOS asks to access a folder or drive you chose, click <strong>Allow</strong>. If you
+          denied access, open{" "}
+          <strong>System Settings → Privacy &amp; Security → Files &amp; Folders</strong>, enable that
+          location for Kestrel, then click Rescan.
+        </p>
+      )}
       {result && (result.limited || !!result.skipped) && (
         <p className="helper">
           {result.limited ? "Scan limit reached. " : ""}

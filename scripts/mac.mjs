@@ -1,5 +1,14 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -64,6 +73,7 @@ if (action === "uninstall") {
       ? process.env.npm_node_execpath
       : process.execPath;
   const stable = read("which", "node") || node;
+  const installation = crypto.randomUUID();
   const agent = {
     Label: label,
     RunAtLoad: true,
@@ -76,9 +86,10 @@ if (action === "uninstall") {
     EnvironmentVariables: {
       PATH: [dirname(stable), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].join(":"),
       KESTREL_NODE: stable,
+      KESTREL_INSTALLATION: installation,
       KESTREL_NAME: read("git", "config", "user.name") || process.env.USER,
-      KESTREL_REPO: process.cwd(),
-      KESTREL_EXAMPLES: process.env.KESTREL_EXAMPLES ?? "1",
+      KESTREL_REPO: process.env.KESTREL_REPO ?? process.cwd(),
+      KESTREL_EXAMPLES: process.env.KESTREL_EXAMPLES ?? "0",
     },
   };
   writeFileSync("dist/agent.json", JSON.stringify(agent));
@@ -90,13 +101,77 @@ if (action === "uninstall") {
     if (occupied)
       throw new Error("Port 4317 is already in use. Stop the running server before installing.");
   }
-  stop();
-  writeFileSync(marker, "Kestrel desktop installation\n");
-  mkdirSync(runtime, { recursive: true });
-  for (const file of ["web", "server.mjs", "mcp.mjs", "backup.mjs"])
-    cpSync(join("dist", file), join(runtime, file), { recursive: true });
-  cpSync("dist/Kestrel.app", app, { recursive: true });
-  cpSync("dist/agent.plist", plist);
+  process.env.KESTREL_HOME = home;
+  const { authorize, prepareUpdate, schemaVersion } = await import("../dist/update.mjs");
+  const lock = join(home, ".installing");
+  mkdirSync(lock);
+  let completed = false;
+  try {
+    authorize(home, (message) => {
+      const dialog = spawnSync(
+        "/usr/bin/osascript",
+        [
+          "-e",
+          `text returned of (display dialog "${message}" with title "Kestrel" default answer "" with hidden answer buttons {"Cancel", "Continue"} default button "Continue" cancel button "Cancel")`,
+        ],
+        { encoding: "utf8" },
+      );
+      if (dialog.status !== 0) throw new Error("Kestrel installation canceled");
+      return dialog.stdout.replace(/\n$/, "");
+    });
+    const staged = join(lock, "runtime");
+    mkdirSync(staged);
+    for (const file of ["web", "server.mjs", "mcp.mjs", "backup.mjs"])
+      cpSync(join("dist", file), join(staged, file), { recursive: true });
+    cpSync("scripts/update.sh", join(staged, "update.sh"));
+    cpSync("dist/Kestrel.app", join(lock, "app"), { recursive: true });
+    cpSync("dist/agent.plist", join(lock, "agent"));
+    writeFileSync(join(lock, "marker"), "Kestrel desktop installation\n");
+    const running = spawnSync("launchctl", ["print", `${domain}/${label}`]).status === 0;
+    const undo = [];
+    let backup;
+    stop();
+    try {
+      backup = await prepareUpdate();
+      if (backup) console.log("Verified pre-update backup:", backup);
+      for (const [name, target] of [
+        ["runtime", runtime],
+        ["app", app],
+        ["agent", plist],
+        ["marker", marker],
+      ]) {
+        const old = join(lock, `${name}.previous`);
+        if (existsSync(target)) {
+          renameSync(target, old);
+          undo.push(() => renameSync(old, target));
+        }
+        renameSync(join(lock, name), target);
+        undo.push(() => rmSync(target, { recursive: true, force: true }));
+      }
+      await start(installation);
+      completed = true;
+    } catch (error) {
+      stop();
+      if (backup && schemaVersion(backup) !== schemaVersion()) {
+        const recovery = join(home, `previous-${installation}`);
+        renameSync(lock, recovery);
+        throw new Error(
+          `Startup failed after migration. Service stopped. Previous files: ${recovery}. Database backup: ${backup}`,
+          { cause: error },
+        );
+      }
+      for (const restore of undo.reverse()) restore();
+      if (running) await start();
+      throw error;
+    }
+    console.log(`Installed ${app}\nhttp://127.0.0.1:4317/\nMCP: ${join(runtime, "mcp.mjs")}`);
+  } finally {
+    if (existsSync(lock) && (completed || !readdirSync(lock).some((name) => name.endsWith(".previous"))))
+      rmSync(lock, { recursive: true, force: true });
+  }
+} else throw new Error("Use install or uninstall");
+
+async function start(expected) {
   // bootout may return before launchd has finished removing the old job.
   for (let attempt = 0; attempt < 10; attempt++) {
     await delay(350);
@@ -109,9 +184,8 @@ if (action === "uninstall") {
     await delay(250);
     ready = await fetch("http://127.0.0.1:4317/api/health", { signal: AbortSignal.timeout(1000) })
       .then((r) => r.json())
-      .then((data) => data.service === "kestrel")
+      .then((data) => data.service === "kestrel" && (!expected || data.installation === expected))
       .catch(() => false);
   }
   if (!ready) throw new Error(`Kestrel did not start. See ${home}/error.log`);
-  console.log(`Installed ${app}\nhttp://127.0.0.1:4317/\nMCP: ${join(runtime, "mcp.mjs")}`);
-} else throw new Error("Use install or uninstall");
+}

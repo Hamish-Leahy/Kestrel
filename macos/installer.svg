@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="886" height="1108" viewBox="0 0 720 900" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#fffbf4"/><stop offset=".47" stop-color="#fff0dd"/>
+      <stop offset=".75" stop-color="#ffcfaa"/><stop offset="1" stop-color="#ff9566"/>
+    </linearGradient>
+    <radialGradient id="light">
+      <stop stop-color="#ffffd9"/><stop offset=".54" stop-color="#fff1c5" stop-opacity=".78"/>
+      <stop offset="1" stop-color="#fff1c5" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sun" x2="0" y2="1">
+      <stop stop-color="#ff8b47"/><stop offset=".7" stop-color="#ffce76"/>
+    </linearGradient>
+    <linearGradient id="river" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="378" y2="800">
+      <stop stop-color="#fff6c4"/><stop offset=".12" stop-color="#ffb174"/><stop offset=".23" stop-color="#f78561"/>
+      <stop offset=".45" stop-color="#a44747"/><stop offset=".77" stop-color="#522f42"/><stop offset="1" stop-color="#291f34"/>
+    </linearGradient>
+    <linearGradient id="ridge">
+      <stop stop-color="#ec8864"/><stop offset=".5" stop-color="#ffb776"/><stop offset="1" stop-color="#f18363"/>
+    </linearGradient>
+    <path id="grove" d="M0 3 3-4 1-3 4-9 3-9 6-18 8-10 7-10 10-6 8-6 10-3
+      13-12 11-10 14-19 13-18 16-28 19-18 18-19 21-10 19-12 22-5 21-5
+      24-14 27-5 25-6 28-2 31-10 29-9 32-17 30-16 33-24 32-23 35-33 38-23 37-24
+      40-16 38-17 41-9 39-10 41-6 44-16 47-7 46-7 49 3Z"/>
+    <path id="bird" d="M0 0q6 0 10 4Q13-1 21-2L14 2l-4 5-4-4Z"/>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h720v460H0z"/>
+  <ellipse cx="360" cy="383" rx="300" ry="206" fill="url(#light)"/>
+  <g fill="none" stroke="#fff9e5" stroke-width="1.3" opacity=".9">
+    <circle cx="360" cy="370" r="105"/><circle cx="360" cy="370" r="89"/><circle cx="360" cy="370" r="73"/>
+  </g>
+  <circle cx="360" cy="370" r="57" fill="url(#sun)"/>
+  <g fill="#fff9e9" opacity=".8">
+    <path d="M0 135q21-4 32-3 15-12 30 0l38 4H0ZM604 106l40-4q10-9 20-6 21-20 44-4l12 1v13Z"/>
+    <path d="m0 235 25-2q11-9 20-5 9-5 17 2l29 5ZM592 304l31-5q18-13 31-9 22-21 47 0l19 2v12Z"/>
+    <path d="m40 319 50-7q13-10 27-7 24-13 46 4 16-1 26 5l68 5ZM395 323l43-4q14-11 29-5 8-2 17 3l47 6Z"/>
+    <path d="m195 350 68-5q15-7 26-3 18-11 36 0l14 4 24 4Z"/>
+  </g>
+  <g fill="#b85c39">
+    <use xlink:href="#bird" transform="translate(461 275) rotate(-9) scale(.82)"/>
+    <use xlink:href="#bird" transform="translate(438 264) rotate(8) scale(.54)"/>
+    <use xlink:href="#bird" transform="translate(434 290) rotate(-5) scale(.44)"/>
+  </g>
+  <!-- The two native Finder icons sit on either side of this flight path. -->
+  <path d="M250 213c42 4 60-41 97-35 37 6 22 55-1 49-29-8 8-70 108-20"
+        fill="none" stroke="#e5642a" stroke-width="3" stroke-dasharray="4 8" stroke-linecap="round"/>
+  <path d="m443 191 25 23-34 1 18-9Z" fill="#f35b24"/>
+  <!-- The mountain pass and the last light on the water. -->
+  <path fill="#ffc088" d="m0 280 52 14 41 26 40 8 23 12 53 1 42-13 21 5 40 20 22 2 19 10 47-21 15-2 23-10 29 10 44-3 67-21 20 2 58-20 14 1 50-29v188H0Z"/>
+  <path fill="url(#ridge)" d="m0 284 33 15 16 1 27 18 33 11 24 1 31 15 75 15 19-4 37 6 17-2 35 11 68-15 27 1 54-23 18 3 36-10 18 2 61-20 47 1 44-15v165H0Z"/>
+  <path fill="#e57556" d="m0 310 24 1 27 16 24 2 55 16 18-2 46 14 79 7 37 10 84 4 47-9 42-3 38-14 53-10 27-13 10 1 57-17 52-19v166H0Z"/>
+  <path fill="#c95a48" d="m0 324 48 18 31-1 22 10 54 3 64 20 38-1 86 9 93-4 31-7 31-2 66-13 32 1 60-22 24-2 40-20v147H0Z"/>
+  <path fill="url(#river)" d="M278 378h164l-59 4q-41 3 6 6c98 6-60 10-22 14 118 10 22 19 13 25s36 9 99 12l24 21h217v440H0V460h247c1-25 89-29 132-42s-106-10-44-20c22-4 100-5 35-9s-30-6-15-8Z"/>
+  <path fill="#fff0b2" d="M344 402h26l-10 1Zm9-18h22l-11 1Zm-44 56 69-5-29 5Zm51-25h34l-22 1Z"/>
+  <g fill="#9f4540">
+    <path d="m0 343 78 19 32-3 50 10 58 21 83 15 47 1-58 6-90 28L0 460ZM720 326l-51 20-29 3-51 20-56 6-52 15-76 7 90 12 225 51Z"/>
+    <use xlink:href="#grove" transform="translate(74 365) scale(.65)"/>
+    <use xlink:href="#grove" transform="translate(101 363) skewY(9) scale(.5)"/>
+    <use xlink:href="#grove" transform="translate(122 367) skewY(10) scale(.61)"/>
+    <use xlink:href="#grove" transform="translate(148 372) skewY(17) scale(.46)"/>
+    <use xlink:href="#grove" transform="translate(530 378) skewY(-7) scale(.43)"/>
+    <use xlink:href="#grove" transform="translate(548 376) skewY(-7) scale(.56)"/>
+    <use xlink:href="#grove" transform="translate(571 373) skewY(-10) scale(.69)"/>
+    <use xlink:href="#grove" transform="translate(600 367) skewY(-18) scale(.86)"/>
+  </g>
+  <g fill="#70353a">
+    <path d="m0 346 63 19 72 33 44 4 62 13 57 5-91 40H0ZM720 345l-86 26-53 16-79 11-55 17-63 7 119 38h217Z"/>
+    <use xlink:href="#grove" transform="translate(12 355) skewY(13) scale(1.3)"/>
+    <use xlink:href="#grove" transform="translate(63 369) skewY(22) scale(1.05)"/>
+    <use xlink:href="#grove" transform="translate(105 388) skewY(20) scale(.78)"/>
+    <use xlink:href="#grove" transform="translate(136 400) skewY(6) scale(.58)"/>
+    <use xlink:href="#grove" transform="translate(470 410) skewY(-13) scale(.57)"/>
+    <use xlink:href="#grove" transform="translate(492 405) skewY(-10) scale(.76)"/>
+    <use xlink:href="#grove" transform="translate(522 400) skewY(-9) scale(.88)"/>
+    <use xlink:href="#grove" transform="translate(558 394) skewY(-11) scale(1.25)"/>
+    <use xlink:href="#grove" transform="translate(610 384) skewY(-17) scale(1.6)"/>
+  </g>
+  <g fill="#422938">
+    <path d="m0 357 68 29 64 35 42 4 55 17 62 18 23 6-55 8-34 1-96 17L0 561ZM720 354l-88 44-30 3-34 16-47 6-66 23-69 14-29 6 93 9 37 8 85 5 148 70Z"/>
+    <use xlink:href="#grove" transform="translate(-27 361) skewY(14) scale(2.32)"/>
+    <use xlink:href="#grove" transform="translate(24 375) skewY(20) scale(1.93)"/>
+    <use xlink:href="#grove" transform="translate(88 409) skewY(16) scale(1.26)"/>
+    <use xlink:href="#grove" transform="translate(135 423) skewY(7) scale(.85)"/>
+    <use xlink:href="#grove" transform="translate(170 428) skewY(15) scale(.68)"/>
+    <use xlink:href="#grove" transform="translate(490 437) skewY(-16) scale(.68)"/>
+    <use xlink:href="#grove" transform="translate(517 429) skewY(-10) scale(1.18)"/>
+    <use xlink:href="#grove" transform="translate(564 421) skewY(-18) scale(1.23)"/>
+    <use xlink:href="#grove" transform="translate(612 408) skewY(-15) scale(1.95)"/>
+    <use xlink:href="#grove" transform="translate(665 398) skewY(-18) scale(2.91)"/>
+  </g>
+  <!-- Continue the view below the usual window for tall, tiled Finder windows. -->
+  <g fill="#ffd68c">
+    <path d="m329 451 65-2-29 3Zm-12 17 35-2-6 2Zm-29 14 87-4-36 5Zm22 7 112-4-63 5Zm-38 22 85-5-30 5Z"/>
+    <path opacity=".48" d="m343 524 98-3-32 4Zm-98 14 123-5-64 6Zm47 17 72-3-36 4Zm-55 27 99-6-43 6Zm89 26 61-3-34 5Z"/>
+    <path opacity=".18" d="m310 564 156-3-45 4Zm-76 31 45-4-11 3Zm45 46 132-8-47 7Zm-20 38 95-5-43 5Z"/>
+  </g>
+  <g fill="#322437">
+    <path d="m0 457 78 24 90 17 33 20 50 9 23 7-156 24L0 632ZM720 452l-130 21-71 23-65 12-24 8 120 20 170 63Z"/>
+    <use xlink:href="#grove" transform="translate(-25 471) skewY(12) scale(3.8)"/>
+    <use xlink:href="#grove" transform="translate(116 500) skewY(14) scale(2.4)"/>
+    <use xlink:href="#grove" transform="translate(461 515) skewY(-13) scale(1.8)"/>
+    <use xlink:href="#grove" transform="translate(531 505) skewY(-14) scale(3.8)"/>
+    <use xlink:href="#grove" transform="translate(624 480) skewY(-18) scale(4.5)"/>
+  </g>
+  <g fill="#251c30">
+    <path d="M0 512l122 44 25 20 58 12 50 38 72 17 46-6 79-12 153-40 115-63v378H0Z"/>
+    <use xlink:href="#grove" transform="translate(-65 549) skewY(11) scale(5.6)"/>
+    <use xlink:href="#grove" transform="translate(128 590) skewY(27) scale(2.5)"/>
+    <use xlink:href="#grove" transform="translate(426 660) skewY(-19) scale(2.6)"/>
+    <use xlink:href="#grove" transform="translate(509 634) skewY(-17) scale(5.8)"/>
+  </g>
+  <g fill="#191625">
+    <path d="M0 640l170 70 122 91 103-23 195-86 130-48v256H0Z"/>
+    <use xlink:href="#grove" transform="translate(-113 638) skewY(24) scale(7.0)"/>
+    <use xlink:href="#grove" transform="translate(145 724) skewY(25) scale(4.2)"/>
+    <use xlink:href="#grove" transform="translate(345 798) skewY(-20) scale(4.5)"/>
+    <use xlink:href="#grove" transform="translate(507 744) skewY(-17) scale(7.8)"/>
+  </g>
+</svg>

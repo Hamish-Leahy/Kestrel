@@ -136,7 +136,10 @@ async function scanAll(roots: string[]) {
     roots.map((root) => scanCode(resolve(root.replace(/^~\//, `${homedir()}/`)))),
   );
   const ok = scans.flatMap((s) => (s.status === "fulfilled" ? [s.value] : []));
-  if (!ok.length) throw new Problem("Cannot read the configured folders. Check Mac folder permissions.");
+  if (!ok.length)
+    throw new Problem(
+      "Cannot read the configured folders. Check the paths in Settings → Git & sync and folder access in System Settings → Privacy & Security → Files & Folders.",
+    );
   return {
     root: roots.join(", "),
     trees: [...new Map(ok.flatMap((s) => s.trees).map((t) => [t.path, t])).values()],
