@@ -192,7 +192,14 @@ function ConfirmIssues({
       } else {
         const refs = issues.map(({ key, version }) => ({ key, version }));
         await api(workspace, "issue-batch", { action, issues: refs, ...(deleting && { confirmation }) });
-        notice(`${subject} ${action}d`);
+        if (action === "archive" || action === "restore") {
+          notice(`${subject} ${action}d`, {
+            undo: {
+              action: action === "archive" ? "restore" : "archive",
+              issues: refs.map(({ key, version }) => ({ key, version: version + 1 })),
+            },
+          });
+        } else notice(`${subject} ${action}d`);
         clear();
       }
       close();

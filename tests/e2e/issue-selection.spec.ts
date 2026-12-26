@@ -62,6 +62,15 @@ test("selection spans list sections and board columns, respects filters and supp
   await bar.getByText("Archive").click();
   await dialog.getByText("Archive", { exact: true }).click();
   await expect(bar).toHaveCount(0);
+  const status = page.getByRole("status");
+  await expect(status).toContainText("2 issues archived");
+  await status.getByRole("button", { name: "Undo" }).click();
+  await expect(status).toHaveText("2 issues restored");
+  await page.getByLabel(`Select ${a.key}`).check();
+  await page.getByLabel("Select all in Done").check();
+  await expect(bar).toContainText("2 selected");
+  await bar.getByText("Archive").click();
+  await dialog.getByText("Archive", { exact: true }).click();
   await expect(page.locator(".card .issue-title")).toHaveText([b.title]);
   await page.getByRole("button", { name: "Archive", exact: true }).click();
   await page.getByRole("button", { name: "Issues", exact: true }).click();
