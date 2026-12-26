@@ -8,3 +8,9 @@
 - **Projects** supports custom logos, moving, archiving, restoring and selecting multiple projects for archive or deletion. Deletion requires typed confirmation and saves a database snapshot first. It removes local tracking data, leaves Git folders and GitHub untouched, and excludes the folder from automatic rediscovery. Reconnect the folder manually to include it again.
 - Use **C** for a new issue, **⌘K** or **/** for search, **⌘Enter** to post a comment and **Esc** to close a panel. List, board and dropdowns follow Backlog → Todo → In progress → In review → Done, with Canceled last.
 - Mention a local key such as `KES-42` in a commit subject or branch, or use a GitHub issue number such as `#42` within its project. You can also link recent commits manually.
+
+## Review changes
+
+Open an issue and select **View diff** beside a linked branch or commit under **Git**. Commits compare against their first parent. Branches compare against their common ancestor with main or the default branch. In a T3 review, **View diff** includes the uncommitted changes in the review preview.
+
+Choose a file and use the comment button beside a line to leave feedback. Comments appear in **Activity** and beside the line when you reopen the same comparison. They stay in Kestrel and do not publish to GitHub. The viewer accepts up to 4 MiB of Git output and displays patches of up to 5,000 lines per file.

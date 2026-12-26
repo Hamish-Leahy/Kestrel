@@ -18,6 +18,7 @@ import {
   type Changes,
   closed,
   type Detail,
+  type DiffRequest,
   type Draft,
   type Issue,
   priorities,
@@ -323,6 +324,7 @@ export function Editor({ data, initial, existing, close, complete }: EditorProps
   );
 }
 
+const DiffViewer = lazy(() => import("./diff"));
 interface DetailProps {
   issue: Issue;
   data: State;
@@ -346,6 +348,7 @@ export function IssueDetail({
   update,
 }: DetailProps) {
   const [editing, setEditing] = useState<Issue>();
+  const [diff, showDiff] = useState<DiffRequest>();
   const [detail, setDetail] = useState<Detail>();
   const [input, setInput] = useState("");
   const [posting, setPosting] = useState(false);
@@ -533,7 +536,27 @@ export function IssueDetail({
         </div>
       )}
       <Resolution issue={i} data={data} refresh={refresh} />
-      <Review issue={i} workspace={data.workspace} refresh={refresh} refreshGit={refreshGit} />
+      {diff && (
+        <Suspense fallback={<p role="status">Loading viewer…</p>}>
+          <DiffViewer
+            request={diff}
+            workspace={data.workspace}
+            events={detail?.events ?? []}
+            close={() => showDiff(undefined)}
+            post={async (body) => {
+              setDetail(await api(data.workspace, "comment", { key: i.key, body }));
+              await refresh();
+            }}
+          />
+        </Suspense>
+      )}
+      <Review
+        showDiff={showDiff}
+        issue={i}
+        workspace={data.workspace}
+        refresh={refresh}
+        refreshGit={refreshGit}
+      />
       <div className="prose">
         {i.description ? (
           <Suspense fallback={i.description}>
@@ -611,8 +634,14 @@ export function IssueDetail({
             {r.type === "commit" ? <GitCommitHorizontal size={16} /> : <GitBranch size={16} />}
             <code>{r.id.slice(0, 7)}</code>
             <span className="truncate">{r.title}</span>
+            <button
+              className="text-button push"
+              onClick={() => showDiff({ key: i.key, type: r.type, id: r.id, title: r.title })}
+            >
+              View diff
+            </button>
             {r.type === "commit" && !r.title.toUpperCase().includes(i.key) && (
-              <button className="icon push" onClick={() => link(r.id, true)} aria-label="Unlink commit">
+              <button className="icon" onClick={() => link(r.id, true)} aria-label="Unlink commit">
                 <X />
               </button>
             )}
