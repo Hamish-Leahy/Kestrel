@@ -1370,6 +1370,14 @@ progress {
   z-index: 20;
   font-size: 13px;
 }
+.toast .text-button {
+  color: #ffffffd1;
+  margin: -6px -8px -6px 0;
+}
+.toast .text-button:hover {
+  color: white;
+  background: #ffffff14;
+}
 .offline {
   background: #fff2e7;
   color: #8f431e;
