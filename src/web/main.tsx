@@ -122,18 +122,21 @@ function App() {
       if (n === lastRequest.current) setOffline(true);
     }
   }, [space]);
-  const refreshGit = useCallback(async () => {
-    const id = ++latestGit.current;
-    setGitBusy(true);
-    try {
-      const value = await api<Repository[]>(space, "git");
-      if (id === latestGit.current) setGit(value);
-    } catch (error) {
-      notice(errorText(error));
-    } finally {
-      if (id === latestGit.current) setGitBusy(false);
-    }
-  }, [notice, space]);
+  const refreshGit = useCallback(
+    async (force = false) => {
+      const id = ++latestGit.current;
+      setGitBusy(true);
+      try {
+        const value = await api<Repository[]>(space, force === true ? "git?refresh=1" : "git");
+        if (id === latestGit.current) setGit(value);
+      } catch (error) {
+        notice(errorText(error));
+      } finally {
+        if (id === latestGit.current) setGitBusy(false);
+      }
+    },
+    [notice, space],
+  );
   useEffect(() => {
     function change() {
       setRoute(route());
@@ -672,7 +675,7 @@ function App() {
               <GitActivity
                 data={data}
                 git={git}
-                refresh={refreshGit}
+                refresh={() => void refreshGit(true)}
                 busy={gitBusy}
                 open={openIssue}
                 edit={editProject}
