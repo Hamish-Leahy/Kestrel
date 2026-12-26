@@ -186,6 +186,28 @@ test("one-way import ignores duplicates, follows source updates, respects local 
   assert.equal(importOne("Three").updated, 0);
   assert.equal(tracker.get(i.key).title, "Local");
 });
+test("import truncates long GitHub fields without splitting characters or resyncing", (t) => {
+  const { tracker } = setup(t);
+  const now = new Date().toISOString();
+  const raw = {
+    number: 23,
+    title: `${"t".repeat(239)}😀`,
+    body: `${"b".repeat(49999)}😀`,
+    state: "OPEN" as const,
+    createdAt: now,
+    updatedAt: now,
+    closedAt: null,
+    labels: { nodes: [{ name: `${"l".repeat(31)}😀` }] },
+  };
+  const run = () => ingest(tracker, tracker.project("KES"), "org/repo", [raw]);
+  assert.equal(run().imported, 1);
+  const [issue] = tracker.issues();
+  assert.equal(issue.title, "t".repeat(239));
+  assert.equal(issue.description, "b".repeat(49999));
+  assert.deepEqual(issue.labels, ["l".repeat(31)]);
+  // A split character never matched its stored copy, so every sync updated it.
+  assert.equal(run().updated, 0);
+});
 test("sync closes imported issues when closed issues are not included", async (t) => {
   const { db, tracker, dir, fixture } = setup(t);
   const { git } = fixture();

@@ -11,6 +11,7 @@ import {
   modelLabel,
   type Session,
 } from "../shared/model";
+import { truncate, truncateMarkdown } from "../shared/text";
 import { git, repoRoot } from "./git";
 import type { Database } from "./storage";
 import { transaction } from "./storage";
@@ -253,9 +254,9 @@ export async function resolveConflicts(
         state,
         sha,
         issue: input.peers.find((peer) => peer.number === number)?.key,
-        files: files.slice(0, 5).map((file) => file.slice(0, 200)),
+        files: files.slice(0, 5).map((file) => truncate(file, 200)),
       })),
-      files: conflict.files.slice(0, 100).map((file) => file.slice(0, 300)),
+      files: conflict.files.slice(0, 100).map((file) => truncate(file, 300)),
     }),
   ].join("\n\n");
   // A send to a busy or waiting thread would queue work or answer a question.
@@ -505,8 +506,5 @@ export async function reviewReport(current: Session, run: Run = cli) {
 
 function assistantText(last?: { role: string; text: string }) {
   if (last?.role !== "assistant" || typeof last.text !== "string") return "";
-  return last.text
-    .replaceAll(homedir(), "~")
-    .replace(/\]\(\/[^)]+\)/g, "]")
-    .slice(0, 18000);
+  return truncateMarkdown(last.text.replaceAll(homedir(), "~").replace(/\]\(\/[^)]+\)/g, "]"), 18000);
 }
