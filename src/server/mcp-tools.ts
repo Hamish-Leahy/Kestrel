@@ -171,7 +171,7 @@ export function mcpServer(db: Database) {
       run(async () => {
         const tracker = resource(workspace);
         const { project } = tracker.get(key);
-        const repos = await repositories(tracker, project);
+        const repos = await repositories(tracker, project, { status: false });
         const detail = tracker.detail(key);
         return {
           ...detail,

@@ -155,7 +155,7 @@ async function dispatch(req: IncomingMessage, url: URL) {
       case "/api/worktrees":
         return worktrees(service, projectKey.parse(url.searchParams.get("project")));
       case "/api/git":
-        return repositories(service);
+        return repositories(service, undefined, { refresh: url.searchParams.has("refresh") });
       case "/api/config":
         return {
           mcpServers: {
@@ -323,7 +323,7 @@ async function dispatch(req: IncomingMessage, url: URL) {
           .parse(input);
         const issue = service.get(key);
         if (!remove) {
-          const [repo] = await repositories(service, issue.project);
+          const [repo] = await repositories(service, issue.project, { status: false });
           const ref = repo?.refs.find((r) => r.type === "commit" && r.id === sha);
           if (!ref) throw new Problem("Choose a recent commit in this project");
           if (extractKeys(ref.title, new Set([key])).length)
