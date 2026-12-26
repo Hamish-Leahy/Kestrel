@@ -9,9 +9,11 @@ import {
   projectKey,
   search,
   updateIssue,
+  usageQuery,
   type Workspace,
   workspace,
 } from "../shared/model";
+import { breakdown, summarize } from "../shared/usage";
 import { repositories } from "./git";
 import { openDatabase } from "./storage";
 import { Problem, Tracker } from "./tracker";
@@ -50,6 +52,27 @@ async function run(action: () => Record<string, unknown> | Promise<Record<string
 }
 const read = { readOnlyHint: true, openWorldHint: false };
 const write = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
+server.registerTool(
+  "get_usage",
+  {
+    description:
+      "Summarize local T3 token usage and estimated USD costs by project and model over the last 1–90 calendar days. Limits are account-wide. Cached reads and writes are separate from input. Reasoning is part of output.",
+    inputSchema: scope.extend(usageQuery.shape),
+    annotations: read,
+  },
+  ({ workspace, ...query }) =>
+    run(async () => {
+      const { records, ...report } = await resource(workspace).usage(query);
+      return {
+        ...report,
+        days: query.days,
+        totals: summarize(records),
+        projects: breakdown(records, (r) => r.project),
+        providers: breakdown(records, (r) => r.provider),
+        models: breakdown(records, (r) => r.model),
+      };
+    }),
+);
 server.registerTool(
   "list_workspaces",
   {

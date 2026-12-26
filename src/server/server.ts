@@ -96,6 +96,11 @@ async function dispatch(req: IncomingMessage, url: URL) {
         return syncer.report;
       case "/api/state":
         return service.state();
+      case "/api/usage":
+        return service.usage({
+          project: url.searchParams.get("project") ?? undefined,
+          days: url.searchParams.has("days") ? Number(url.searchParams.get("days")) : undefined,
+        });
       case "/api/revision":
         return service.settings();
       case "/api/issue":

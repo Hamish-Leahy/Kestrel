@@ -9,6 +9,7 @@ import {
   ChevronsUpDown,
   CircleUserRound,
   ClipboardCheck,
+  Coins,
   Ellipsis,
   FolderKanban,
   GitBranch,
@@ -26,6 +27,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { Changes, Draft, Issue, Project, Repository, State, Workspace } from "../shared/model";
 import { Editor, IssueDetail } from "./editor";
+import { Tokens, UsagePeriod } from "./tokens";
 import { Avatar, api, errorText, Name, Notice, Popup, ProjectIcon } from "./ui";
 import { IssueViews } from "./views";
 import { CommandMenu, GitActivity, Preferences, ProjectForm, Projects } from "./workspace";
@@ -38,6 +40,7 @@ const navigation = {
   projects: { name: "Projects", icon: FolderKanban },
   git: { name: "Git activity", icon: GitBranch },
   archive: { name: "Archive", icon: Archive },
+  tokens: { name: "Tokens", icon: Coins },
 };
 type Page = keyof typeof navigation;
 type Overlay =
@@ -67,6 +70,7 @@ function App() {
   const [message, notify] = useState("");
   const [gitBusy, setGitBusy] = useState(false);
   const [inlineBusy, setInlineBusy] = useState(false);
+  const [usageDays, setUsageDays] = useState(30);
   const lastRequest = useRef(0);
   const latestGit = useRef(0);
   const noticeTimer = useRef<number>(0);
@@ -281,7 +285,7 @@ function App() {
     );
   }
   const newProject = () => editProject();
-  const issuePage = current !== "projects" && current !== "git";
+  const issuePage = current !== "projects" && current !== "git" && current !== "tokens";
   const mobileToggle = (
     <button aria-label="Open sidebar" className="icon mobile-toggle" onClick={() => showMobile(true)}>
       <PanelLeftOpen />
@@ -413,6 +417,7 @@ function App() {
               )}
             </nav>
             <div className="aside-bottom">
+              {navButton("tokens")}
               <button className="navitem" onClick={() => preferences(true)}>
                 <PlugZap />
                 MCP server
@@ -497,7 +502,9 @@ function App() {
                   )}
                 </Popup>
               )}
-              {current === "projects" ? (
+              {current === "tokens" ? (
+                <UsagePeriod days={usageDays} setDays={setUsageDays} />
+              ) : current === "projects" ? (
                 <button className="primary" onClick={newProject}>
                   <Plus />
                   New project
@@ -516,7 +523,15 @@ function App() {
                 )
               )}
             </div>
-            {current === "projects" ? (
+            {current === "tokens" ? (
+              <Tokens
+                key={space}
+                data={data}
+                days={usageDays}
+                open={openIssue}
+                manage={() => go(space, "projects")}
+              />
+            ) : current === "projects" ? (
               <Projects
                 complete={async () => {
                   await refresh();

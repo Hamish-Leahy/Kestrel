@@ -16,6 +16,8 @@ export default defineConfig({
     reuseExistingServer: false,
     env: {
       KESTREL_HOME: home,
+      T3CODE_HOME: join(home, "t3"),
+      CODEX_HOME: join(home, "codex"),
       KESTREL_CODE_ROOT: home,
       KESTREL_NAME: "Local Tester",
       KESTREL_PORT: "4393",

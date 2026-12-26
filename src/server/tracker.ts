@@ -15,9 +15,11 @@ import {
   type State,
   type search,
   updateIssue,
+  usageQuery,
   type Workspace,
 } from "../shared/model";
 import { allocate, transaction } from "./storage";
+import { readUsage, type UsageLink } from "./usage";
 
 export class Problem extends Error {
   constructor(
@@ -163,6 +165,18 @@ export class Tracker {
         "SELECT key,name,icon,path,logo FROM projects WHERE workspace=? AND archived=? ORDER BY rowid",
       )
       .all(this.space, +archived) as unknown as Project[];
+  }
+  usage(input: z.input<typeof usageQuery> = {}) {
+    const { project, days } = usageQuery.parse(input);
+    const projects = project ? [this.project(project)] : this.projects();
+    const links = this.db
+      .prepare(`
+      SELECT s.thread, i.project, i.key AS issue FROM resolution_sessions s
+      JOIN issues i ON i.key=s.key JOIN projects p ON p.key=i.project
+      WHERE p.workspace=? AND p.archived=0 AND i.example=0 AND s.thread IS NOT NULL
+        AND (? IS NULL OR i.project=?)`)
+      .all(this.space, project ?? null, project ?? null) as unknown as UsageLink[];
+    return readUsage(projects, links, days);
   }
   private checkPublishing(key: string) {
     const active = this.db

@@ -272,3 +272,8 @@ export interface Session {
   status: string;
   link: string | null;
 }
+
+export const usageQuery = z.strictObject({
+  project: projectKey.optional(),
+  days: z.number().int().min(1).max(90).default(30),
+});
