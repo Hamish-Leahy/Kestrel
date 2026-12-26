@@ -234,7 +234,17 @@ async function dispatch(req: IncomingMessage, url: URL) {
       case "/api/logos": {
         const p = service.project(projectKey.parse(input.key));
         if (!p.path) throw new Problem("Connect a Git repo first");
-        return repoLogos(p.path).catch(() => {
+        return repoLogos(p.path).catch((error: unknown) => {
+          const fault =
+            error && typeof error === "object"
+              ? (error as { code?: string; killed?: boolean })
+              : undefined;
+          if (fault?.killed || fault?.code === "ETIMEDOUT")
+            throw new Problem(
+              "Git timed out while listing repository images. Check the repository size.",
+            );
+          if (fault?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
+            throw new Problem("The repository file list is too large to scan for images.");
           throw new Problem("No accessible images in this repo's current commit");
         });
       }

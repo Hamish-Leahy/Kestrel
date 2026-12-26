@@ -55,7 +55,15 @@ export async function documentDraft(tracker: Tracker, key: string) {
   const commit = await git(root, "rev-parse", "--verify", "HEAD^{commit}").catch(() => {
     throw new Problem("This repository needs a local commit first.");
   });
-  const tree = await git(root, "ls-tree", "-rlz", commit).catch(() => {
+  const tree = await git(root, "ls-tree", "-rlz", commit).catch((error: unknown) => {
+    const fault =
+      error && typeof error === "object" ? (error as { code?: string; killed?: boolean }) : undefined;
+    if (fault?.killed || fault?.code === "ETIMEDOUT")
+      throw new Problem(
+        "Git timed out while reading the local file list. Verify the checkout and its size.",
+      );
+    if (fault?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
+      throw new Problem("The local file list is too large to read.");
     throw new Problem("Couldn’t read the local file list. Verify the checkout and its size.");
   });
   const files = tree.split("\0").flatMap((line) => {
