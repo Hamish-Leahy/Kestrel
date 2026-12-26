@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { Approval, Issue } from "../shared/model";
+import type { Approval, DiffRequest, Issue } from "../shared/model";
+import { readDiff } from "./git";
 import { command, commitChanges, inspectChanges, planFor, pushBranch } from "./review-git";
 import { transaction } from "./storage";
 import { githubOrigin } from "./sync";
@@ -180,6 +181,14 @@ export class Reviews {
         throw new Problem("The GitHub origin differs from the imported issue repository.");
     }
     return { ...changes, repo };
+  }
+  async diff(tracker: Tracker, request: Extract<DiffRequest, { type: "review" }>) {
+    const { root, base, head, tree } = await this.inspect(
+      eligible(tracker, request.key, request.version),
+    );
+    if (base !== request.base || head !== request.head || tree !== request.tree)
+      throw new Problem("Changes have moved. Reload the review to see the latest diff.");
+    return readDiff(root, base, tree);
   }
   async preview(tracker: Tracker, key: string, version: number) {
     const context = eligible(tracker, key, version);

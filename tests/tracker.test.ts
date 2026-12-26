@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { discover, scanCode } from "../src/server/discovery";
-import { extractKeys, repoLogos, repositories } from "../src/server/git";
+import { extractKeys, linkedDiff, repoLogos, repositories } from "../src/server/git";
 import { openDatabase } from "../src/server/storage";
 import { githubOrigin, ingest } from "../src/server/sync";
 import {
@@ -17,6 +17,7 @@ import {
   threadState,
 } from "../src/server/t3";
 import { Tracker } from "../src/server/tracker";
+import { removeWorktree, worktrees } from "../src/server/worktrees";
 import { createIssue, search } from "../src/shared/model";
 
 function setup(t: TestContext) {
@@ -247,4 +248,81 @@ test("bulk deletion is transactional and manually removed repos remain excluded"
   tracker.batchProjects(["KES", "WEB"], "delete");
   assert.equal(tracker.get(second.key).parent, null);
   assert.equal(discover(await scanCode(dir), tracker).repositories.length, 0);
+});
+
+test("worktree cleanup verifies the registered checkout and keeps its branch", async (t) => {
+  const { tracker, dir, fixture } = setup(t);
+  const { git, root } = fixture();
+  const path = join(dir, "old checkout");
+  git("worktree", "add", "-qb", "topic", path);
+  const [main, linked] = await worktrees(tracker, "KES");
+  assert.equal(main.path, root);
+  assert.equal(main.protection, "Main worktree");
+  assert.equal(linked.protection, "");
+  assert.ok(linked.bytes !== null && linked.bytes > 0);
+  await assert.rejects(removeWorktree(tracker, main), /protected/);
+  await assert.rejects(removeWorktree(tracker, { ...linked, path: dir }), /protected/);
+  await assert.rejects(removeWorktree(tracker, { ...linked, identity: "stale" }), /protected/);
+  git("worktree", "lock", path);
+  await assert.rejects(removeWorktree(tracker, linked), /protected/);
+  git("worktree", "unlock", path);
+  writeFileSync(join(root, ".git/info/exclude"), "private.txt\n");
+  for (const file of ["private.txt", "local", "logo.svg"]) {
+    writeFileSync(join(path, file), "unsaved");
+    await assert.rejects(removeWorktree(tracker, linked), /protected/);
+    rmSync(join(path, file));
+  }
+  git("-C", path, "restore", "logo.svg");
+  git("-C", path, "commit", "--allow-empty", "-qm", "Moved");
+  await assert.rejects(removeWorktree(tracker, linked), /protected/);
+  const current = (await worktrees(tracker, "KES"))[1];
+  await removeWorktree(tracker, current);
+  assert.equal((await worktrees(tracker, "KES")).length, 1);
+  assert.equal(git("rev-parse", "topic").toString().trim(), current.head);
+});
+
+test("worktrees bound to a Kestrel session or detached from a branch are protected", async (t) => {
+  const { tracker, dir, fixture, create, db } = setup(t);
+  const { git } = fixture();
+  const path = join(dir, "session");
+  git("worktree", "add", "-qb", "session", path);
+  const linked = (await worktrees(tracker, "KES"))[1];
+  const issue = create("Work in progress");
+  db.prepare("INSERT INTO resolution_sessions(key,status,branch,started) VALUES(?,?,?,?)").run(
+    issue.key,
+    "running",
+    "session",
+    new Date().toISOString(),
+  );
+  await assert.rejects(removeWorktree(tracker, linked), /protected/);
+  assert.equal((await worktrees(tracker, "KES"))[1].protection, "Linked T3 session");
+  git("-C", path, "checkout", "-q", "--detach");
+  assert.equal((await worktrees(tracker, "KES"))[1].protection, "Detached HEAD");
+});
+
+test("issue diffs only read linked revisions and preserve paths, binary markers and whitespace", async (t) => {
+  const { create, fixture, tracker } = setup(t);
+  const { key } = create("Review feature");
+  const { git, root } = fixture();
+  const base = git("rev-parse", "HEAD").toString().trim();
+  tracker.link(key, base, false);
+  const first = await linkedDiff(tracker, { type: "commit", key, id: base });
+  assert.equal(first.files[0].path, "logo.svg");
+  const title = `feature/${key}`;
+  git("checkout", "-qb", title);
+  writeFileSync(join(root, "new file.ts"), "const n = 1;   \n");
+  writeFileSync(join(root, "binary"), "\0\0");
+  git("add", ".");
+  git("commit", "-qm", `${key} feature`);
+  const id = git("rev-parse", "HEAD").toString().trim();
+  const diff = await linkedDiff(tracker, { type: "branch", title, id, key });
+  assert.equal(diff.base, base);
+  assert.match(diff.files[0].patch, /Binary files/);
+  assert.equal(diff.files[1].path, "new file.ts");
+  assert.match(diff.files[1].patch, /\+const n = 1; {3}\n$/);
+  assert.deepEqual(await linkedDiff(tracker, { type: "commit", id, key }), diff);
+  await assert.rejects(
+    linkedDiff(tracker, { type: "commit", id, key: create("Other").key }),
+    /link changed/,
+  );
 });

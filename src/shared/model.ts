@@ -277,3 +277,35 @@ export const usageQuery = z.strictObject({
   project: projectKey.optional(),
   days: z.number().int().min(1).max(90).default(30),
 });
+
+export const worktreeRemoval = z.object({
+  project: projectKey,
+  path: z.string().min(1),
+  head: z.string().regex(/^[a-f0-9]{40,64}$/),
+  branch: z.string().min(1),
+  identity: z.string().min(1),
+});
+export type Worktree = z.infer<typeof worktreeRemoval> & {
+  bytes: number | null;
+  activity: number | null;
+  protection: string;
+};
+
+const revision = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+export const diffRequest = z.discriminatedUnion("type", [
+  z.object({ key: issueKey, type: z.literal("commit"), id: revision }),
+  z.object({ key: issueKey, type: z.literal("branch"), id: revision, title: z.string() }),
+  approval
+    .pick({ key: true, version: true, base: true, head: true, tree: true })
+    .extend({ type: z.literal("review") }),
+]);
+export type DiffRequest = z.infer<typeof diffRequest>;
+export interface FileDiff {
+  path: string;
+  patch: string;
+}
+export interface ChangeSet {
+  base: string;
+  target: string;
+  files: FileDiff[];
+}

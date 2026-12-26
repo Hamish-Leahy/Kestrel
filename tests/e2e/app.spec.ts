@@ -221,3 +221,48 @@ test("the sidebar avatar edits the local profile separately from Settings", asyn
   await profile.click();
   await expect(name).toHaveValue("Alex Rivera");
 });
+
+test("linked diffs highlight code and persist inline comments on the correct side", async ({
+  page,
+  request,
+}) => {
+  const { issues } = await (await request.get("/api/state?workspace=hld")).json();
+  const { key, project } = issues[0];
+  const id = "a".repeat(40);
+  await page.route("**/api/git?*", (route) =>
+    route.fulfill({
+      json: [{ project, refs: [{ project, type: "commit", id, title: key, keys: [key] }] }],
+    }),
+  );
+  await page.route("**/api/diff?*", (route) =>
+    route.fulfill({
+      json: {
+        base: "b".repeat(40),
+        target: id,
+        files: [
+          { path: "example.ts", patch: "@@ -4 +4 @@\n-const before = 1;\n+const after = 2;\n" },
+          { path: "other.ts", patch: "@@ -4 +4 @@\n-const other = 3;\n+const next = 4;\n" },
+        ],
+      },
+    }),
+  );
+  await page.goto(`/#/hld/issues/${key}`);
+  const open = page.getByRole("button", { name: "View diff" });
+  await open.click();
+  const viewer = page.locator(".diff-view");
+  await expect(viewer.locator(".hljs-keyword").first()).toHaveText("const");
+  await viewer.getByRole("button", { name: "Comment on old line 4" }).click();
+  await viewer.getByLabel("Line comment").fill("Check this value");
+  await viewer.getByRole("button", { name: "Add comment" }).click();
+  await expect(viewer.locator(".diff-note p")).toHaveText("Check this value");
+  await viewer.getByLabel("Changed file").click();
+  await page.getByRole("option", { name: "other.ts" }).click();
+  await expect(viewer.getByLabel("Changed file")).toHaveText("other.ts");
+  await expect(viewer.locator(".diff-note")).toHaveCount(0);
+  await viewer.getByLabel("Close", { exact: true }).click();
+  await expect(page.locator(".event.comment").last()).toContainText("example.ts · old 4");
+  await expect(page.locator(".event.comment").last()).not.toContainText("/diff/");
+  await page.reload();
+  await open.click();
+  await expect(viewer.locator('[data-sign="-"] + .diff-note')).toContainText("Check this value");
+});
