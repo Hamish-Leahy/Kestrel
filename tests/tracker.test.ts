@@ -1,13 +1,21 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { discover, scanCode } from "../src/server/discovery";
 import { extractKeys, linkedDiff, repoLogos, repositories } from "../src/server/git";
 import { openDatabase } from "../src/server/storage";
-import { githubOrigin, ingest } from "../src/server/sync";
+import { githubOrigin, ingest, Synchronizer } from "../src/server/sync";
 import {
   initSessions,
   launch,
@@ -166,6 +174,7 @@ test("one-way import ignores duplicates, follows source updates, respects local 
     state: "OPEN" as const,
     createdAt: now,
     updatedAt: now,
+    closedAt: null,
     labels: { nodes: [] },
   };
   const importOne = (title: string) => ingest(tracker, p, "org/repo", [{ ...raw, title }]);
@@ -176,6 +185,105 @@ test("one-way import ignores duplicates, follows source updates, respects local 
   tracker.update({ key: i.key, version: i.version, changes: { title: "Local" } });
   assert.equal(importOne("Three").updated, 0);
   assert.equal(tracker.get(i.key).title, "Local");
+});
+test("sync closes imported issues when closed issues are not included", async (t) => {
+  const { db, tracker, dir, fixture } = setup(t);
+  const { git } = fixture();
+  git("remote", "add", "origin", "https://github.com/org/repo.git");
+  // A fake gh returns fixture data and, like the real CLI, exits 1 when an issue is missing.
+  const file = join(dir, "remote.json");
+  const log = join(dir, "queries.log");
+  writeFileSync(
+    join(dir, "gh"),
+    `#!${process.execPath}
+const fs = require("node:fs");
+const query = process.argv.find((a) => a.startsWith("query="));
+fs.appendFileSync(${JSON.stringify(log)}, query + "\\n");
+const all = JSON.parse(fs.readFileSync(${JSON.stringify(file)}, "utf8"));
+if (query.includes("issues(first")) {
+  const nodes = all.filter((i) => i.state === "OPEN" || query.includes("CLOSED"));
+  console.log(JSON.stringify([{ data: { repository: { issues: { nodes } } } }]));
+} else {
+  const repository = {};
+  for (const [, n] of query.matchAll(/issue\\(number:(\\d+)\\)/g))
+    repository["i" + n] = all.find((i) => i.number === Number(n)) ?? null;
+  console.log(JSON.stringify({ data: { repository } }));
+  if (Object.values(repository).includes(null)) process.exitCode = 1;
+}
+`,
+    { mode: 0o755 },
+  );
+  const path = process.env.PATH;
+  process.env.PATH = `${dir}:${path}`;
+  t.after(() => {
+    process.env.PATH = path;
+  });
+  const past = "2026-01-01T00:00:00Z";
+  const issue = (number: number, closedAt: string | null = null) => ({
+    number,
+    title: `Remote ${number}`,
+    body: "Body",
+    state: closedAt ? "CLOSED" : "OPEN",
+    createdAt: past,
+    updatedAt: closedAt ?? past,
+    closedAt,
+    labels: { nodes: [] },
+  });
+  const publish = (...issues: object[]) => writeFileSync(file, JSON.stringify(issues));
+  const settings = tracker.settings();
+  tracker.configure(
+    settings.name,
+    { name: "Team", logo: null },
+    { ...tracker.options(), autoConnect: false, github: true, includeClosed: false, aiClaims: true },
+  );
+  const sync = async () => {
+    const report = await new Synchronizer(db).sync();
+    assert.deepEqual(report.errors, []);
+    return report;
+  };
+  const local = (number: number) => {
+    const found = tracker.issues().find((i) => i.source?.endsWith(`/issues/${number}`));
+    assert.ok(found);
+    return found;
+  };
+  const edit = (number: number, changes: object) => {
+    const { key, version } = local(number);
+    tracker.update({ key, version, changes });
+  };
+  publish(...[1, 2, 3, 4, 5].map((n) => issue(n)));
+  assert.equal((await sync()).imported, 5);
+  edit(2, { assignee: "AI", title: "Local title" });
+  db.prepare("INSERT OR REPLACE INTO ai_jobs(key,status,created) VALUES(?,'Queued',?)").run(
+    local(2).key,
+    past,
+  );
+  edit(3, { status: "In progress" });
+
+  // 1 is unedited, 2 is assigned to AI, 3 has started, 4 was deleted, 5 is open, 6 was never imported.
+  const closed = new Date().toISOString();
+  publish(issue(1, closed), issue(2, closed), issue(3, closed), issue(5), issue(6, closed));
+  const report = await sync();
+  assert.equal(report.imported, 0);
+  assert.equal(report.updated, 2);
+  assert.equal(local(1).status, "Done");
+  assert.equal(local(2).status, "Done");
+  assert.equal(local(2).title, "Local title");
+  assert.equal(local(2).assignee, "AI");
+  assert.equal(local(2).jobStatus, null);
+  assert.equal(local(3).status, "In progress");
+  assert.equal(local(4).status, "Todo");
+  assert.equal(local(5).status, "Todo");
+  assert.equal(tracker.claim(), null);
+  assert.doesNotMatch(readFileSync(log, "utf8"), /issue\(number:(3|5|6)\)/);
+
+  // A local reopen wins until GitHub closes the issue again.
+  edit(2, { title: "Reopened", status: "Todo" });
+  assert.equal((await sync()).updated, 0);
+  assert.equal(local(2).status, "Todo");
+  const later = new Date(Date.now() + 1000).toISOString();
+  publish(issue(1, closed), issue(2, later), issue(3, closed), issue(5));
+  assert.equal((await sync()).updated, 1);
+  assert.equal(local(2).status, "Done");
 });
 test("issue model overrides the default and stays bound to the session", async (t) => {
   const { tracker, fixture, create } = setup(t);
