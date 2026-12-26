@@ -1,24 +1,43 @@
-import type { DatabaseSync } from "node:sqlite";
 import type { z } from "zod";
 import {
+  archiveDone,
+  type Changes,
   comment,
   createIssue,
+  createPlan,
   type Detail,
   type Draft,
+  displayName,
   type Event,
   type Issue,
+  type IssueBatch,
+  type ItemType,
+  issueBatch,
+  issueStage,
+  itemType,
   type Options,
+  type Plan,
   type Project,
+  planDescription,
+  planId,
+  planVersion,
   preferences,
   priorities,
+  promotePlan,
+  readAlert,
+  removalBlock,
   type SpaceInfo,
   type State,
+  type StopTarget,
   type search,
+  searchPlans,
+  stopTarget,
   updateIssue,
+  updatePlan,
   usageQuery,
   type Workspace,
 } from "../shared/model";
-import { allocate, transaction } from "./storage";
+import { allocate, type Database, transaction } from "./storage";
 import { readUsage, type UsageLink } from "./usage";
 
 export class Problem extends Error {
@@ -31,7 +50,7 @@ export class Problem extends Error {
 }
 
 const selectIssue = `SELECT i.*,pr.status prStatus,pr.message prMessage,pr.number prNumber,pr.repo prRepo,
-  (SELECT status FROM resolution_sessions s WHERE s.key=i.key) sessionStatus,
+  pr.resolvingKey,(SELECT model FROM resolution_sessions s WHERE s.key=coalesce(pr.resolvingKey,i.key)) sessionModel,(SELECT status FROM resolution_sessions s WHERE s.key=coalesce(pr.resolvingKey,i.key)) sessionStatus,
   (SELECT status FROM ai_jobs j WHERE j.key=i.key) jobStatus,
   (SELECT error FROM ai_jobs j WHERE j.key=i.key) jobError,(SELECT count(*) FROM events e WHERE e.key=i.key AND e.kind='comment') comments
   FROM issues i JOIN projects p ON p.key=i.project LEFT JOIN pull_requests pr ON pr.key=i.key
@@ -44,13 +63,20 @@ function issueFromRow(row: Record<string, unknown>): Issue {
     example: !!row.example,
   } as Issue;
 }
+const selectPlan = `SELECT a.id,a.kind,a.title,a.description,a.criteria,a.priority,a.project,a.horizon,
+  a.version,a.archived,a.issue,a.created,a.updated,a.createdBy,a.reviewSource,a.assignee
+  FROM plans a LEFT JOIN projects p ON p.key=a.project
+  WHERE a.workspace=? AND (a.project IS NULL OR (p.workspace=a.workspace AND p.archived=0))`;
+function planFromRow(row: Record<string, unknown>): Plan {
+  return { ...row, archived: !!row.archived } as Plan;
+}
 function display(value: unknown) {
   if (Array.isArray(value)) return value.join(", ") || "none";
   return String(value ?? "none");
 }
 export class Tracker {
   constructor(
-    readonly db: DatabaseSync,
+    readonly db: Database,
     readonly space: Workspace,
     readonly actor = "You",
   ) {}
@@ -91,6 +117,14 @@ export class Tracker {
     const row = this.db.prepare("SELECT options FROM settings").get();
     return preferences.parse(JSON.parse(String(row?.options)));
   }
+  rememberItemType(type: ItemType) {
+    const value = itemType.parse(type);
+    this.db
+      .prepare(`UPDATE settings SET options=json_set(options,'$.lastItemType',?),revision=revision+1
+      WHERE json_extract(options,'$.lastItemType') IS NOT ?`)
+      .run(value, value);
+    return { ok: true };
+  }
   configure(name: string, info: Omit<SpaceInfo, "id">, options: Options) {
     return transaction(this.db, () => {
       this.checkName(info.name, this.space);
@@ -99,9 +133,15 @@ export class Tracker {
       this.db
         .prepare("UPDATE workspaces SET name=?,logo=? WHERE id=?")
         .run(info.name, info.logo, this.space);
-      this.db
-        .prepare("UPDATE settings SET name=?,options=?,revision=revision+1")
-        .run(name, JSON.stringify(options));
+      const { desktopMcp, lastItemType } = this.options();
+      this.db.prepare("UPDATE settings SET name=?,options=?,revision=revision+1").run(
+        name,
+        JSON.stringify({
+          ...options,
+          desktopMcp,
+          lastItemType,
+        }),
+      );
       return { ok: true };
     });
   }
@@ -126,6 +166,10 @@ export class Tracker {
     this.checkPublishing(key);
     if (action === "delete") {
       if (p.path) this.db.prepare("INSERT OR IGNORE INTO excluded VALUES(?)").run(p.path);
+      // Keep the original planning notes in the workspace after their project goes away.
+      this.db
+        .prepare("UPDATE plans SET project=NULL,issue=NULL,version=version+1,updated=? WHERE project=?")
+        .run(new Date().toISOString(), key);
       const ids = "SELECT key FROM issues WHERE project=?";
       for (const field of ["parent", "blockedBy"]) {
         this.db
@@ -154,6 +198,9 @@ export class Tracker {
       )
         throw new Problem("Remove relationships to other projects before moving this project");
       this.db.prepare("UPDATE projects SET workspace=? WHERE key=?").run(target, key);
+      this.db
+        .prepare("UPDATE plans SET workspace=?,version=version+1,updated=? WHERE project=?")
+        .run(target, new Date().toISOString(), key);
     } else
       this.db.prepare("UPDATE projects SET archived=? WHERE key=?").run(+(action === "archive"), key);
     this.touch();
@@ -181,8 +228,8 @@ export class Tracker {
   private checkPublishing(key: string) {
     const active = this.db
       .prepare(`SELECT pr.key FROM pull_requests pr JOIN issues i ON i.key=pr.key
-      WHERE i.project=? AND pr.status IN ('Publishing','Waiting')`)
-      .get(key);
+      WHERE i.project=? AND (pr.status IN ('Publishing','Waiting','Resolving') OR pr.lease>?)`)
+      .get(key, Date.now());
     if (active) throw new Problem(`Finish or pause the merge for ${active.key} first.`, 409);
   }
   project(key: string) {
@@ -234,11 +281,46 @@ export class Tracker {
       revision: number;
     };
   }
+  finishSetup(name: string) {
+    return transaction(this.db, () => {
+      if (this.settings().name) throw new Problem("Setup is already complete.", 409);
+      this.rename(name);
+      this.db.exec(
+        "UPDATE issues SET reviewer=(SELECT name FROM settings) WHERE example=1 AND assignee='AI' AND reviewer=''",
+      );
+    });
+  }
+  setDesktopMcp(enabled: boolean) {
+    this.db
+      .prepare(
+        "UPDATE settings SET options=json_set(options,'$.desktopMcp',json(?)),revision=revision+1",
+      )
+      .run(JSON.stringify(enabled));
+  }
   rename(name: string) {
-    this.db.prepare("UPDATE settings SET name=?,revision=revision+1").run(name);
+    this.db.prepare("UPDATE settings SET name=?,revision=revision+1").run(displayName.parse(name));
   }
   touch() {
     this.db.exec("UPDATE settings SET revision=revision+1");
+  }
+  readAlert(input: z.infer<typeof readAlert>) {
+    const change = readAlert.parse(input);
+    const ids = "ids" in change ? change.ids : [change.id];
+    const seen = "seen" in change && change.seen === false ? 0 : 1;
+    return transaction(this.db, () => {
+      const result = this.db
+        .prepare("UPDATE alerts SET seen=? WHERE seen<>? AND id IN (SELECT value FROM json_each(?))")
+        .run(seen, seen, JSON.stringify(ids));
+      if (result.changes) this.touch();
+      return { ok: true };
+    });
+  }
+  private alerts(seen: boolean) {
+    return this.db
+      .prepare(`SELECT a.id,a.key,p.workspace,i.title,i.status,a.message,a.time
+      FROM alerts a JOIN issues i ON i.key=a.key JOIN projects p ON p.key=i.project
+      WHERE a.seen=? AND p.archived=0 AND i.archived=0 ORDER BY a.id DESC LIMIT ?`)
+      .all(+seen, seen ? 30 : -1) as unknown as State["alerts"];
   }
   state(): State {
     return {
@@ -246,15 +328,178 @@ export class Tracker {
       workspace: this.space,
       projects: this.projects(),
       archivedProjects: this.projects(true),
+      // Expose just the inventory of archived projects. Editing still requires restoring the project.
+      archivedProjectItems: this.db
+        .prepare(`
+        SELECT i.project, 'Issue' kind, i.title, i.key FROM issues i JOIN projects p ON p.key=i.project
+          WHERE p.workspace=? AND p.archived=1
+        UNION ALL
+        SELECT a.project, a.kind, a.title, NULL FROM plans a JOIN projects p ON p.key=a.project
+          WHERE p.workspace=? AND p.archived=1 AND a.workspace=p.workspace
+        ORDER BY title`)
+        .all(this.space, this.space) as unknown as State["archivedProjectItems"],
       spaces: this.spaces(),
       options: this.options(),
+      plans: this.plans(),
       issues: this.issues(),
-      alerts: this.db
-        .prepare(
-          "SELECT a.id,a.key,p.workspace,a.message,a.time FROM alerts a JOIN issues i ON i.key=a.key JOIN projects p ON p.key=i.project WHERE a.seen=0 AND p.archived=0 AND i.archived=0 ORDER BY a.id DESC LIMIT 100",
-        )
-        .all() as unknown as State["alerts"],
+      // Include hidden alerts in the cursor so restoring a project doesn't replay old banners.
+      alertCursor: Number(this.db.prepare("SELECT max(id) AS id FROM alerts").get()?.id ?? 0),
+      alerts: this.alerts(false),
+      recentAlerts: this.alerts(true),
     };
+  }
+  plans() {
+    return this.db
+      .prepare(`${selectPlan} ORDER BY a.updated DESC,a.id DESC`)
+      .all(this.space)
+      .map(planFromRow);
+  }
+  plan(id: number) {
+    const row = this.db.prepare(`${selectPlan} AND a.id=?`).get(this.space, planId.parse(id));
+    if (!row) throw new Problem("Plan not found in this workspace", 404);
+    return planFromRow(row);
+  }
+  searchPlans(input: z.input<typeof searchPlans>) {
+    const f = searchPlans.parse(input);
+    const query = f.query?.toLowerCase();
+    const results = this.plans().filter(
+      (p) =>
+        (f.includeArchived || !p.archived) &&
+        (f.needsReview === undefined || !!p.reviewSource === f.needsReview) &&
+        (!f.assignee || p.assignee === f.assignee) &&
+        (!f.kind || p.kind === f.kind) &&
+        (!f.horizon || p.horizon === f.horizon) &&
+        (!f.project || p.project === f.project) &&
+        (!query ||
+          [p.kind, p.title, p.description, p.criteria, p.project, p.issue]
+            .join(" ")
+            .toLowerCase()
+            .includes(query)),
+    );
+    return {
+      total: results.length,
+      plans: results.slice(f.offset, f.offset + f.limit).map(({ description, criteria, ...p }) => ({
+        ...p,
+        summary: (description || criteria).slice(0, 200),
+      })),
+    };
+  }
+  private reviewSource(kind: Plan["kind"], generated: boolean) {
+    if (this.actor !== "You") return this.actor;
+    if (!generated) return null;
+    if (kind !== "Documentation") throw new Problem("Only documentation can be generated from code.");
+    return "Code generator";
+  }
+  createPlan(input: z.input<typeof createPlan>, generated = false) {
+    const p = createPlan.parse(input);
+    if (this.actor !== "You" && input.assignee === undefined) p.assignee = "AI";
+    return transaction(this.db, () => {
+      if (!this.spaces().some((s) => s.id === this.space)) throw new Problem("Workspace not found", 404);
+      if (p.project) this.project(p.project);
+      const now = new Date().toISOString();
+      const row = this.db
+        .prepare(`INSERT INTO plans(workspace,project,kind,title,description,criteria,horizon,priority,created,updated,createdBy,reviewSource,assignee)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(
+          this.space,
+          p.project,
+          p.kind,
+          p.title,
+          p.description,
+          p.criteria,
+          p.horizon,
+          p.priority,
+          now,
+          now,
+          this.actor,
+          this.reviewSource(p.kind, generated),
+          p.assignee,
+        );
+      this.touch();
+      return this.plan(Number(row.lastInsertRowid));
+    });
+  }
+  private editablePlan(id: number, version: number) {
+    const plan = this.plan(id);
+    if (plan.version !== version)
+      throw new Problem("This plan changed elsewhere. Reopen it to see the latest version.", 409);
+    if (plan.issue)
+      throw new Problem(`This plan already became ${plan.issue}. Open that issue to make changes.`, 409);
+    return plan;
+  }
+  updatePlan(input: z.infer<typeof updatePlan>, generated = false) {
+    const { id, version, changes } = updatePlan.parse(input);
+    return transaction(this.db, () => {
+      const old = this.editablePlan(id, version);
+      const p = { ...old, ...changes };
+      if ((old.kind === "Documentation") !== (p.kind === "Documentation"))
+        throw new Problem("Create a separate document or planning item.");
+      const changed = (Object.keys(changes) as (keyof typeof changes)[]).some(
+        (key) => key !== "archived" && key !== "assignee" && old[key] !== changes[key],
+      );
+      // Moving an item into or out of Archive never counts as a review.
+      const source = changed || generated ? this.reviewSource(p.kind, generated) : null;
+      if (p.project) this.project(p.project);
+      this.db
+        .prepare(`UPDATE plans SET project=?,kind=?,title=?,description=?,criteria=?,horizon=?,priority=?,
+        archived=?,reviewSource=?,assignee=?,updated=?,version=version+1 WHERE id=?`)
+        .run(
+          p.project,
+          p.kind,
+          p.title,
+          p.description,
+          p.criteria,
+          p.horizon,
+          p.priority,
+          +p.archived,
+          source ?? old.reviewSource,
+          p.assignee,
+          new Date().toISOString(),
+          id,
+        );
+      this.touch();
+      return this.plan(id);
+    });
+  }
+  reviewPlan(input: z.infer<typeof planVersion>) {
+    if (this.actor !== "You") throw new Problem("Only you can mark this item reviewed.", 403);
+    const { id, version } = planVersion.parse(input);
+    return transaction(this.db, () => {
+      const plan = this.editablePlan(id, version);
+      if (plan.archived || !plan.reviewSource)
+        throw new Problem("This item is not awaiting review.", 409);
+      this.db
+        .prepare(`UPDATE plans SET reviewSource=NULL,updated=?,version=version+1,
+        assignee=CASE WHEN assignee='AI' THEN 'Me' ELSE assignee END WHERE id=?`)
+        .run(new Date().toISOString(), id);
+      this.touch();
+      return this.plan(id);
+    });
+  }
+  promotePlan(input: z.infer<typeof promotePlan>) {
+    const { id, version, project } = promotePlan.parse(input);
+    return transaction(this.db, () => {
+      const p = this.editablePlan(id, version);
+      if (p.kind === "Documentation") throw new Problem("Documents cannot be turned into issues.");
+      if (p.archived) throw new Problem("Restore this plan before creating an issue", 409);
+      if (p.project && p.project !== project) throw new Problem("Change the plan’s project first", 409);
+      const issue = this.insertIssue(
+        createIssue.parse({
+          project,
+          title: p.title,
+          description: planDescription(p),
+          priority: p.priority,
+          status: issueStage[p.horizon],
+          labels: [p.kind],
+          assignee: "Unassigned",
+        }),
+        `Created from ${p.kind.toLowerCase()} #${id} in Kestrel`,
+      );
+      this.db
+        .prepare("UPDATE plans SET archived=1,project=?,issue=?,updated=?,version=version+1 WHERE id=?")
+        .run(project, issue.key, new Date().toISOString(), id);
+      return { plan: this.plan(id), issue };
+    });
   }
   issues() {
     return this.db.prepare(`${selectIssue} ORDER BY i.rowid DESC`).all(this.space).map(issueFromRow);
@@ -337,97 +582,203 @@ export class Tracker {
   }
   create(input: Draft) {
     const d = createIssue.parse(input);
-    return transaction(this.db, () => {
-      this.project(d.project);
-      const key = allocate(this.db, d.project);
-      this.validateLinks(key, d);
-      const now = new Date().toISOString();
-      this.db
-        .prepare(`INSERT INTO issues(key,project,title,description,status,priority,assignee,labels,due,parent,blockedBy,created,updated)
+    return transaction(this.db, () => this.insertIssue(d, "Created this issue"));
+  }
+  private insertIssue(d: Draft, message: string) {
+    this.project(d.project);
+    const key = allocate(this.db, d.project);
+    this.validateLinks(key, d);
+    const now = new Date().toISOString();
+    this.db
+      .prepare(`INSERT INTO issues(key,project,title,description,status,priority,assignee,labels,due,parent,blockedBy,created,updated)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-        .run(
-          key,
-          d.project,
-          d.title,
-          d.description,
-          d.status,
-          d.priority,
-          d.assignee,
-          JSON.stringify([...new Set(d.labels)]),
-          d.due,
-          d.parent,
-          d.blockedBy,
-          now,
-          now,
-        );
-      if (d.assignee === "AI") {
-        this.db
-          .prepare("UPDATE issues SET reviewer=? WHERE key=?")
-          .run(d.reviewer || this.settings().name, key);
-        this.schedule(key);
-      }
-      this.record(key, "created", "Created this issue");
-      return this.get(key);
-    });
+      .run(
+        key,
+        d.project,
+        d.title,
+        d.description,
+        d.status,
+        d.priority,
+        d.assignee,
+        JSON.stringify([...new Set(d.labels)]),
+        d.due,
+        d.parent,
+        d.blockedBy,
+        now,
+        now,
+      );
+    if (d.assignee === "AI") {
+      this.db
+        .prepare("UPDATE issues SET reviewer=? WHERE key=?")
+        .run(d.reviewer || this.settings().name, key);
+      this.schedule(key);
+    }
+    this.record(key, "created", message);
+    return this.get(key);
   }
   update(input: z.infer<typeof updateIssue>) {
     const { key, version, changes } = updateIssue.parse(input);
     return transaction(this.db, () => {
-      const old = this.get(key);
-      if (old.prStatus === "Publishing" || old.prStatus === "Waiting")
-        throw new Problem("Finish or pause the pending merge before editing this issue.", 409);
-      if (old.version !== version)
-        throw new Problem("This issue changed elsewhere. Review the latest version and retry.", 409);
-      const next = { ...old, ...changes };
-      next.reviewer = next.assignee === "AI" ? next.reviewer || this.settings().name : null;
-      next.labels = [...new Set(next.labels)];
-      if ("parent" in changes || "blockedBy" in changes) this.validateLinks(key, next);
-      const messages = Object.keys(changes).flatMap((name) => {
-        const field = name as keyof typeof changes;
-        if (JSON.stringify(old[field]) === JSON.stringify(next[field])) return [];
-        if (field === "archived") return [next.archived ? "Archived this issue" : "Restored this issue"];
-        if (field === "description") return ["Edited the description"];
-        return [
-          "Changed " +
-            (field === "blockedBy" ? "blocker" : field) +
-            " from " +
-            display(old[field]) +
-            " to " +
-            display(next[field]),
-        ];
-      });
-      if (!messages.length) return old;
-      if (next.assignee !== "AI" || next.status !== "In progress" || next.archived) next.agent = null;
-      this.db
-        .prepare(`UPDATE issues SET title=?,description=?,status=?,priority=?,assignee=?,labels=?,due=?,parent=?,blockedBy=?,
-        archived=?,agent=?,reviewer=?,version=version+1,example=0,updated=? WHERE key=?`)
-        .run(
-          next.title,
-          next.description,
-          next.status,
-          next.priority,
-          next.assignee,
-          JSON.stringify(next.labels),
-          next.due,
-          next.parent,
-          next.blockedBy,
-          +next.archived,
-          next.agent,
-          next.reviewer,
-          new Date().toISOString(),
-          key,
-        );
-      if (
-        next.assignee !== "AI" ||
-        next.archived ||
-        ["Done", "Canceled", "In review"].includes(next.status)
-      )
-        this.db.prepare("DELETE FROM ai_jobs WHERE key=?").run(key);
-      else if (old.assignee !== "AI") this.schedule(key);
-      if (next.status !== "In review") this.db.prepare("UPDATE alerts SET seen=1 WHERE key=?").run(key);
-      this.record(key, "changed", messages.join("\n"));
+      this.applyChanges(this.get(key), version, changes);
       return this.get(key);
     });
+  }
+  checkStop({ key, version, target }: StopTarget) {
+    const issue = this.get(key);
+    if (issue.version !== version || stopTarget(issue) !== target)
+      throw new Problem(`Work on ${key} changed. Review the selection and retry.`, 409);
+    if (
+      issue.prStatus === "Publishing" ||
+      this.db.prepare("SELECT 1 FROM pull_requests WHERE key=? AND lease>?").get(key, Date.now())
+    )
+      throw new Problem(`A request is in progress for ${key}. Refresh and retry.`, 409);
+    return issue;
+  }
+  stopLocal(targets: StopTarget[]) {
+    return transaction(this.db, () => {
+      for (const target of targets) {
+        const issue = this.checkStop(target);
+        if (target.target === "session") throw new Problem("Interrupt the linked T3 session first.");
+        if (target.target === "merge") {
+          if (
+            !this.db
+              .prepare(
+                "UPDATE pull_requests SET status='Needs attention',message='Auto-merge paused.' WHERE key=? AND status='Waiting' AND lease=0",
+              )
+              .run(issue.key).changes
+          )
+            throw new Problem("A GitHub request is in progress. Refresh and try again.", 409);
+          this.record(issue.key, "git", "Paused automatic merge.");
+        } else {
+          // Leaving a canceled job assigned to AI would make it claimable via MCP.
+          this.applyChanges(issue, target.version, { assignee: "Unassigned" });
+        }
+      }
+      return { ok: true };
+    });
+  }
+  archiveDone(input: z.infer<typeof archiveDone>) {
+    const { issues } = archiveDone.parse(input);
+    return transaction(this.db, () => {
+      for (const { key, version } of issues) {
+        const issue = this.get(key);
+        if (issue.status !== "Done" || issue.archived)
+          throw new Problem(`${key} is no longer in Done. Review the list and retry.`, 409);
+        const blocked = removalBlock(issue);
+        if (blocked) throw new Problem(blocked, 409);
+        this.applyChanges(issue, version, { archived: true });
+      }
+      return { archived: issues.length };
+    });
+  }
+  batchIssues(input: Exclude<IssueBatch, { action: "stop" }>) {
+    const { action, issues } = issueBatch.parse(input);
+    if (action === "stop") throw new Problem("Use the session stop action.");
+    return transaction(this.db, () => {
+      for (const { key, version } of issues) {
+        const issue = this.get(key);
+        const blocked = action !== "restore" && removalBlock(issue);
+        if (blocked) throw new Problem(blocked, 409);
+        if (action === "delete") this.checkEditable(issue, version, true);
+        else {
+          if (issue.archived === (action === "archive"))
+            throw new Problem(`${key} changed. Review the selection and retry.`, 409);
+          this.applyChanges(issue, version, { archived: action === "archive" });
+        }
+      }
+      if (action === "delete") {
+        // Validate the entire selection before detaching any selected parents or blockers.
+        const keys = JSON.stringify(issues.map((i) => i.key));
+        const ids = "SELECT value FROM json_each(?)";
+        const now = new Date().toISOString();
+        this.db
+          .prepare(`UPDATE plans SET issue=NULL,updated=?,version=version+1 WHERE issue IN (${ids})`)
+          .run(now, keys);
+        this.db
+          .prepare(`UPDATE issues SET
+          parent=CASE WHEN parent IN (${ids}) THEN NULL ELSE parent END,
+          blockedBy=CASE WHEN blockedBy IN (${ids}) THEN NULL ELSE blockedBy END,
+          updated=?,version=version+1 WHERE parent IN (${ids}) OR blockedBy IN (${ids})`)
+          .run(keys, keys, now, keys, keys);
+        this.db.prepare(`DELETE FROM links WHERE key IN (${ids})`).run(keys);
+        this.db.prepare(`DELETE FROM events WHERE key IN (${ids})`).run(keys);
+        this.db.prepare(`DELETE FROM issues WHERE key IN (${ids})`).run(keys);
+        this.touch();
+      }
+      return { count: issues.length };
+    });
+  }
+  private checkEditable(old: Issue, version: number, workflow: boolean) {
+    const { key } = old;
+    if (old.resolvingKey && workflow)
+      throw new Problem(`Wait for conflict resolution on ${old.resolvingKey} to finish.`, 409);
+    if (old.prStatus === "Publishing" || old.prStatus === "Waiting")
+      throw new Problem("Finish or pause the pending merge before editing this issue.", 409);
+    if (this.db.prepare("SELECT 1 FROM pull_requests WHERE key=? AND lease>?").get(key, Date.now()))
+      throw new Problem("Wait for the T3 request to finish before editing this issue.", 409);
+    if (old.version !== version)
+      throw new Problem("This issue changed elsewhere. Review the latest version and retry.", 409);
+  }
+  private applyChanges(old: Issue, version: number, changes: Changes) {
+    const { key } = old;
+    this.checkEditable(
+      old,
+      version,
+      "status" in changes || "assignee" in changes || "archived" in changes,
+    );
+    if ("modelOverride" in changes && old.sessionStatus)
+      throw new Problem("A linked T3 session already has a model.", 409);
+    const next = { ...old, ...changes };
+    next.reviewer = next.assignee === "AI" ? next.reviewer || this.settings().name : null;
+    next.labels = [...new Set(next.labels)];
+    if ("parent" in changes || "blockedBy" in changes) this.validateLinks(key, next);
+    const messages = Object.keys(changes).flatMap((name) => {
+      const field = name as keyof typeof changes;
+      if (JSON.stringify(old[field]) === JSON.stringify(next[field])) return [];
+      if (field === "archived") return [next.archived ? "Archived this issue" : "Restored this issue"];
+      if (field === "modelOverride") return [`Changed AI model to ${next.modelOverride ?? "default"}`];
+      if (field === "description") return ["Edited the description"];
+      return [
+        "Changed " +
+          (field === "blockedBy" ? "blocker" : field) +
+          " from " +
+          display(old[field]) +
+          " to " +
+          display(next[field]),
+      ];
+    });
+    if (!messages.length) return;
+    if (next.assignee !== "AI" || next.status !== "In progress" || next.archived) next.agent = null;
+    this.db
+      .prepare(`UPDATE issues SET title=?,description=?,status=?,priority=?,assignee=?,labels=?,due=?,parent=?,blockedBy=?,
+        archived=?,agent=?,reviewer=?,modelOverride=?,version=version+1,example=0,updated=? WHERE key=?`)
+      .run(
+        next.title,
+        next.description,
+        next.status,
+        next.priority,
+        next.assignee,
+        JSON.stringify(next.labels),
+        next.due,
+        next.parent,
+        next.blockedBy,
+        +next.archived,
+        next.agent,
+        next.reviewer,
+        next.modelOverride ?? null,
+        new Date().toISOString(),
+        key,
+      );
+    if (
+      next.assignee !== "AI" ||
+      next.archived ||
+      ["Done", "Canceled", "In review"].includes(next.status)
+    )
+      this.db.prepare("DELETE FROM ai_jobs WHERE key=?").run(key);
+    else if (old.assignee !== "AI") this.schedule(key);
+    if (next.archived || next.assignee !== old.assignee || next.status !== old.status)
+      this.db.prepare("UPDATE alerts SET seen=1 WHERE key=?").run(key);
+    this.record(key, "changed", messages.join("\n"));
   }
   comment(input: z.infer<typeof comment>) {
     const { key, body } = comment.parse(input);

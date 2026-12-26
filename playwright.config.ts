@@ -11,7 +11,7 @@ export default defineConfig({
   timeout: 18000,
   use: { baseURL, channel: process.env.CI ? "chromium" : "chrome", trace: "retain-on-failure" },
   webServer: {
-    command: "node dist/server.mjs",
+    command: "node --import tsx tests/e2e/seed.ts && node dist/server.mjs",
     url: `${baseURL}/api/health`,
     reuseExistingServer: false,
     env: {
@@ -23,7 +23,7 @@ export default defineConfig({
       KESTREL_PORT: "4393",
       KESTREL_AUTO: "0",
       KESTREL_GITHUB: "0",
-      KESTREL_EXAMPLES: "1",
+      KESTREL_EXAMPLES: "0",
       KESTREL_REPO: "",
     },
   },

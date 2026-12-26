@@ -230,8 +230,11 @@ test("Tracker respects workspace, project moves, archives and issue links", asyn
       else process.env[key] = value;
     }
   });
+  db.prepare("INSERT INTO workspaces(id,name,logo) VALUES('hld','HLD',NULL)").run();
+  db.prepare(
+    "INSERT INTO projects(key,workspace,name,icon,path,next) VALUES('KES','hld','Kestrel','kestrel',?,1)",
+  ).run(repo);
   const tracker = new Tracker(db, "hld");
-  tracker.saveProject({ ...tracker.project("KES"), path: repo }, true);
   const other = new Tracker(db, "personal");
   const issue = tracker.create(createIssue.parse({ project: "KES", title: "Check usage" }));
   db.prepare(

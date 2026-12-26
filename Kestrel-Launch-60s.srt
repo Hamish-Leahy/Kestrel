@@ -1,0 +1,70 @@
+1
+00:00:00,520 --> 00:00:04,790
+What if your next big idea
+could start right here?
+
+2
+00:00:05,360 --> 00:00:06,910
+Meet Kestrel.
+
+3
+00:00:07,050 --> 00:00:09,600
+Your local AI workspace.
+
+4
+00:00:10,170 --> 00:00:13,870
+Map out what matters now
+and what comes next.
+
+5
+00:00:14,370 --> 00:00:18,600
+Say you want to build an activity feed.
+
+6
+00:00:19,170 --> 00:00:23,550
+Write down what it should do
+and how you’ll know it works.
+
+7
+00:00:24,020 --> 00:00:28,340
+Kestrel turns those details
+into a brief for AI.
+
+8
+00:00:28,650 --> 00:00:30,250
+Ready to build?
+
+9
+00:00:31,620 --> 00:00:35,500
+Create an issue,
+then drag it into progress.
+
+10
+00:00:36,470 --> 00:00:40,830
+Choose AI as your teammate
+and stay in the loop.
+
+11
+00:00:41,940 --> 00:00:46,970
+Follow along as your agent
+connects the pieces and runs the tests.
+
+12
+00:00:47,700 --> 00:00:49,150
+Read the report.
+
+13
+00:00:49,210 --> 00:00:50,850
+Review the changes.
+
+14
+00:00:50,920 --> 00:00:53,220
+You decide when to ship.
+
+15
+00:00:54,020 --> 00:00:55,730
+Get Kestrel free today
+
+16
+00:00:55,790 --> 00:00:59,570
+at kestrel.hldgroup.org.

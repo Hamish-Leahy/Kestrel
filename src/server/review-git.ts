@@ -69,6 +69,30 @@ const origin = async (root: string) => {
     throw new Problem("A single matching GitHub fetch and push origin is required.");
   return repo;
 };
+// Populate only the object database. Do not advance origin/main, FETCH_HEAD or any worktree.
+export async function fetchObjects(root: string, repo: string, commits: string[]) {
+  const types = await command(
+    "git",
+    ["cat-file", "--batch-check=%(objecttype)"],
+    root,
+    `${commits.join("\n")}\n`,
+  );
+  const found = types.split("\n");
+  const missing = commits.filter((_, index) => found[index] !== "commit");
+  if (!missing.length) return;
+  if ((await origin(root)) !== repo) throw new Problem("The origin changed. Reload the review.");
+  await remote(
+    root,
+    "fetch",
+    "--no-write-fetch-head",
+    "--no-tags",
+    "--no-prune",
+    "--no-recurse-submodules",
+    "--refmap=",
+    "origin",
+    ...missing,
+  );
+}
 const sensitive =
   /(?:^|\/)(?:\.env(?:\..*)?|\.npmrc|\.netrc|credentials\.json|id_(?:rsa|ed25519)|[^/]+\.(?:pem|p12|pfx|key))$/i;
 export async function inspectChanges(root: string, issue: Issue, current: Session) {
@@ -96,12 +120,13 @@ export async function inspectChanges(root: string, issue: Issue, current: Sessio
       (await origin(worktree)) !== repo)
   )
     throw new Problem("The session needs its own linked worktree with the same GitHub origin.");
+  if (
+    worktree &&
+    ((dirty && (await local(worktree, "ls-files", "-u"))) ||
+      (await local(worktree, "rev-parse", "-q", "--verify", "MERGE_HEAD").catch(() => "")))
+  )
+    throw new Problem("Finish resolving the worktree merge first.");
   if (dirty) {
-    if (
-      (await local(worktree, "ls-files", "-u")) ||
-      (await local(worktree, "rev-parse", "-q", "--verify", "MERGE_HEAD").catch(() => ""))
-    )
-      throw new Problem("Finish resolving the worktree merge first.");
     // Model the exact commit without changing the worktree's real staging area.
     const tmp = await mkdtemp(join(tmpdir(), "kestrel-index-"));
     try {
@@ -125,7 +150,7 @@ export async function inspectChanges(root: string, issue: Issue, current: Sessio
   const stats = (await local(root, "diff", "--shortstat", base, tree)).trim();
   return { root, worktree, dirty, originRepo: repo, repo, branch, head, tree, base, files, stats };
 }
-type Snapshot = Awaited<ReturnType<typeof inspectChanges>>;
+export type Snapshot = Awaited<ReturnType<typeof inspectChanges>>;
 export function planFor(snapshot: Snapshot, issue: Issue, report: string): ReviewPlan {
   const { repo, branch, head, tree, base, files, stats } = snapshot;
   const title = `${issue.key} · ${issue.title}`.replace(/[\r\n]+/g, " ").slice(0, 250);
@@ -146,7 +171,7 @@ export function planFor(snapshot: Snapshot, issue: Issue, report: string): Revie
     "## Review",
     [
       `- Human reviewer: ${issue.reviewer}`,
-      "- Agent: GPT-5.6 Luna via T3 Code",
+      "- Agent: T3 Code",
       `- Priority: ${issue.priority}`,
       issue.labels.length && `- Labels: ${issue.labels.join(", ")}`,
       `- Branch: \`${branch}\` → \`main\``,
@@ -158,8 +183,8 @@ export function planFor(snapshot: Snapshot, issue: Issue, report: string): Revie
     .join("\n\n");
   return { repo, branch, head, tree, base, files, stats, title, body };
 }
-export async function commitChanges(s: Snapshot, approval: Approval) {
-  const { repo, branch, head, tree, base, dirty, root, worktree } = s;
+export function checkSnapshot(s: Snapshot, approval: Omit<Approval, "title" | "body">) {
+  const { repo, branch, head, tree, base } = s;
   if (
     repo !== approval.repo ||
     branch !== approval.branch ||
@@ -171,6 +196,10 @@ export async function commitChanges(s: Snapshot, approval: Approval) {
       "The branch or files changed since you opened the review. Refresh and check the new changes.",
       409,
     );
+}
+export async function commitChanges(s: Snapshot, approval: Approval) {
+  checkSnapshot(s, approval);
+  const { branch, head, tree, dirty, root, worktree } = s;
   if (!dirty) return head;
   if (
     (await local(worktree, "branch", "--show-current")) !== branch ||

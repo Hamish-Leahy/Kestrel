@@ -15,6 +15,8 @@ import { createPortal } from "react-dom";
 type Item = { value: string; label: string; disabled?: boolean };
 type Props = {
   value?: string;
+  icon?: ReactNode;
+  selectedLabel?: string;
   children: ReactNode;
   onChange: (e: { target: { value: string } }) => void;
   disabled?: boolean;
@@ -112,7 +114,8 @@ export function Dropdown(props: Props) {
           }
         }}
       >
-        <span className="truncate">{current?.label ?? "Choose…"}</span>
+        {props.icon}
+        <span className="truncate">{props.selectedLabel ?? current?.label ?? "Choose…"}</span>
         <ChevronDown size={14} />
       </button>
       {visible &&

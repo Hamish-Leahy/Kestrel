@@ -4,15 +4,18 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
+import { conflictReport } from "../src/server/conflicts";
 import { Reviews } from "../src/server/reviews";
 import { openDatabase } from "../src/server/storage";
-import { reviewReport } from "../src/server/t3";
+import { refreshSession, resolveConflicts, reviewReport, session } from "../src/server/t3";
 import { Tracker } from "../src/server/tracker";
-import { approval, createIssue } from "../src/shared/model";
+import { approval, createIssue, deconflict } from "../src/shared/model";
+import { addTeam } from "./team";
 
 function setup(t: TestContext) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "kestrel-review-")));
   const db = openDatabase(join(dir, "db.sqlite"));
+  addTeam(db);
   t.after(() => {
     db.close();
     rmSync(dir, { recursive: true, force: true });
@@ -36,7 +39,7 @@ function setup(t: TestContext) {
   git(root, "remote", "add", "origin", "https://github.com/example/project.git");
   git(root, "update-ref", "refs/remotes/origin/main", "HEAD");
   git(root, "push", remote, "main");
-  const tracker = new Tracker(db, "hld");
+  const tracker = new Tracker(db, "team");
   tracker.clearExamples();
   tracker.saveProject({ ...tracker.project("KES"), path: root }, true);
   const { key, version } = tracker.create(
@@ -69,6 +72,7 @@ function setup(t: TestContext) {
     headRefName: branch,
     headRefOid: "",
     baseRefName: "main",
+    baseRefOid: git(root, "rev-parse", "main"),
     isCrossRepository: false,
     isDraft: false,
     mergeStateStatus: "CLEAN",
@@ -76,6 +80,15 @@ function setup(t: TestContext) {
     statusCheckRollup: [{ conclusion: "SUCCESS" }],
   };
   const host: Host = {
+    conflicts: (s, number, main) =>
+      conflictReport(
+        s,
+        number,
+        main,
+        async () => [],
+        async () => {},
+      ),
+    resolve: async () => assert.fail("Unexpected T3 request"),
     canonical: async (repo) => (repo === "example/project" ? "example/renamed" : repo),
     report: async (current) =>
       reviewReport(current, async () =>
@@ -217,7 +230,7 @@ test("failed checks, pausing and changed heads never merge, retries reuse the PR
 test("stale files, mismatched origins, credential files and agent approval fail closed", async (t) => {
   const { tracker, key, version, db, root, git, reviews, tree, actions, preview } = setup(t);
   const input = await preview();
-  await assert.rejects(reviews.preview(new Tracker(db, "hld", "AI"), key, version), /completed T3/);
+  await assert.rejects(reviews.preview(new Tracker(db, "team", "AI"), key, version), /completed T3/);
   writeFileSync(join(tree, "new file.txt"), "changed since preview");
   assert.equal((await reviews.approve(tracker, input)).prStatus, "Needs attention");
   assert.equal(git(tree, "rev-parse", "HEAD"), input.head);
@@ -244,6 +257,368 @@ test("a failed GitHub POST preserves an edited draft and recovers the exact comm
   await reviews.approve(tracker, retried);
   assert.deepEqual(actions, ["push", "merge"]);
   assert.equal(tracker.get(key).status, "Done");
+});
+
+async function conflicted(t: TestContext) {
+  const ctx = setup(t);
+  const { git, root, key, reviews, tracker, pull, host, version, actions } = ctx;
+  const original = pull.baseRefOid;
+  const peer = join(root, "..", "Peer");
+  git(root, "worktree", "add", "-q", "--detach", peer, original);
+  function commit(base: string, file: string, text: string) {
+    git(peer, "switch", "--detach", "-q", base);
+    writeFileSync(join(peer, file), text);
+    git(peer, "add", "--", file);
+    git(peer, "commit", "-qm", "Peer change");
+    return git(peer, "rev-parse", "HEAD");
+  }
+  const merged = commit(original, "README.md", "landed on main\n");
+  const main = commit(merged, "other.txt", "unrelated\n");
+  const collision = commit(original, "new file.txt", "other PR\n");
+  const inherited = commit(main, "notes.txt", "inherits conflicting main\n");
+  pull.baseRefOid = main;
+  pull.mergeStateStatus = "DIRTY";
+  const initial = await ctx.preview();
+  const issue = await reviews.approve(tracker, initial);
+  assert.equal(issue.prStatus, "Needs attention");
+  assert.match(issue.prMessage ?? "", /merge conflicts/);
+  const files = (number: number, sha: string, merged = false) => ({
+    number,
+    title: `PR ${number} $(untrusted)`,
+    headRefOid: sha,
+    baseRefName: "main",
+    state: merged ? ("MERGED" as const) : ("OPEN" as const),
+    mergeCommit: merged ? { oid: sha } : null,
+  });
+  host.conflicts = (s, n, m) =>
+    conflictReport(
+      s,
+      n,
+      m,
+      async (repo, state) => {
+        assert.equal(repo, "example/renamed");
+        return state === "open"
+          ? [
+              files(42, collision),
+              files(43, collision),
+              files(44, inherited),
+              { ...files(45, collision), baseRefName: "release" },
+            ]
+          : [files(40, merged, true), files(41, main, true), files(39, original, true)];
+      },
+      async () => {},
+    );
+  const plan = await reviews.preview(tracker, key, version);
+  const { repo, branch, tree, base, head } = plan;
+  const input = deconflict.parse({
+    key,
+    version,
+    number: 42,
+    repo,
+    branch,
+    tree,
+    base,
+    head,
+    main,
+    peers: plan.conflict?.peers,
+  });
+  const prompts: string[] = [];
+  host.resolve = (current, request, conflict) =>
+    resolveConflicts(current, request, conflict, async (args, text) => {
+      if (args[1] === "show")
+        return JSON.stringify({ thread: { threadId: current.thread, branch, status: "completed" } });
+      assert.deepEqual(args, ["thread", "send", "mcp:example", "-"]);
+      actions.push("send");
+      prompts.push(text ?? "");
+      return "sent";
+    });
+  return { ...ctx, input, initial, prompts, plan, original, collision, merged };
+}
+
+test("Git attributes conflicts to the introducing merge and open PR, excluding inherited conflicts and other bases", async (t) => {
+  const {
+    tracker,
+    key,
+    version,
+    reviews,
+    plan,
+    git,
+    root,
+    tree,
+    original,
+    actions,
+    host,
+    collision,
+    merged,
+  } = await conflicted(t);
+  assert.deepEqual(plan.conflict?.files, ["README.md"]);
+  assert.equal(plan.conflict?.partial, false);
+  assert.deepEqual(plan.conflict?.pulls, [
+    { number: 43, state: "OPEN", sha: collision, title: "PR 43 $(untrusted)", files: ["new file.txt"] },
+    { number: 40, state: "MERGED", sha: merged, title: "PR 40 $(untrusted)", files: ["README.md"] },
+  ]);
+  assert.equal(git(root, "rev-parse", "origin/main"), original);
+  assert.match(git(root, "diff"), /private local work/);
+  assert.equal(git(tree, "status", "--porcelain"), "");
+  assert.deepEqual(actions, ["push", "create"]);
+  host.conflicts = (s, n, m) =>
+    conflictReport(
+      s,
+      n,
+      m,
+      async () => {
+        throw new Error("offline");
+      },
+      async () => {},
+    );
+  const partial = (await reviews.preview(tracker, key, version)).conflict;
+  assert.ok(partial?.partial);
+  assert.deepEqual(partial.files, ["README.md"]);
+  assert.deepEqual(partial.pulls, []);
+});
+
+test("deconfliction sends once to the existing thread, then requires fresh human review on the same PR", async (t) => {
+  const {
+    key,
+    tracker,
+    reviews,
+    input,
+    prompts,
+    actions,
+    git,
+    tree,
+    root,
+    remote,
+    branch,
+    initial,
+    pull,
+    preview,
+  } = await conflicted(t);
+  let finishPoll!: (value: string) => void;
+  const oldPoll = refreshSession(
+    tracker,
+    key,
+    () =>
+      new Promise((resolve) => {
+        finishPoll = resolve;
+      }),
+  );
+  const attempts = await Promise.allSettled([
+    reviews.deconflict(tracker, input),
+    reviews.deconflict(tracker, input),
+  ]);
+  assert.equal(attempts.filter((r) => r.status === "fulfilled").length, 1);
+  const completed = JSON.stringify({ thread: { threadId: "mcp:example", branch, status: "completed" } });
+  finishPoll(completed);
+  await oldPoll;
+  assert.equal(tracker.get(key).status, "In progress");
+  assert.equal(tracker.get(key).prStatus, "Resolving");
+  assert.equal(session(tracker, key)?.status, "running");
+  assert.equal(session(tracker, key)?.thread, "mcp:example");
+  assert.equal(tracker.state().alerts.length, 0);
+  assert.equal(prompts.length, 1);
+  for (const detail of [
+    branch,
+    input.head,
+    input.main,
+    "PR #42",
+    "README.md",
+    '"number":43',
+    "Do not push",
+  ])
+    assert.ok(prompts[0].includes(detail), detail);
+  assert.doesNotMatch(prompts[0], /untrusted\)/);
+  await reviews.poll();
+  await assert.rejects(reviews.approve(tracker, initial));
+  assert.deepEqual(actions, ["push", "create", "send"]);
+  // Simulate T3 completing a non-rewriting local merge and reporting completion.
+  git(root, "update-ref", "refs/remotes/origin/main", input.main);
+  assert.throws(() => git(tree, "merge", "--no-edit", "origin/main"));
+  writeFileSync(join(tree, "README.md"), "combined change\n");
+  git(tree, "add", "README.md");
+  git(tree, "commit", "-qm", "Resolve merge conflict");
+  await refreshSession(tracker, key, async () => completed);
+  assert.equal(tracker.get(key).status, "In review");
+  assert.equal(tracker.get(key).prStatus, "Needs attention");
+  assert.equal(tracker.get(key).prNumber, 42);
+  assert.equal(tracker.get(key).reviewer, "Reviewer");
+  assert.equal(tracker.state().alerts.length, 1);
+  await reviews.poll();
+  assert.equal(git(remote, "rev-parse", branch), input.head);
+  assert.deepEqual(actions, ["push", "create", "send"]);
+  await assert.rejects(reviews.approve(tracker, initial));
+  const next = await reviews.preview(tracker, key, tracker.get(key).version);
+  assert.equal(next.conflict, undefined);
+  assert.equal(next.base, input.main);
+  assert.notEqual(next.head, input.head);
+  assert.ok(!next.files.includes("other.txt"));
+  pull.mergeStateStatus = "CLEAN";
+  await reviews.approve(tracker, await preview());
+  assert.deepEqual(actions, ["push", "create", "send", "push", "merge"]);
+  assert.equal(tracker.get(key).status, "Done");
+});
+
+test("deconfliction rejects stale or unsafe requests and releases the reservation on T3 failure", async (t) => {
+  const { db, key, version, tracker, reviews, host, input, tree, pull, actions } = await conflicted(t);
+  await assert.rejects(reviews.deconflict(new Tracker(db, "team", "AI"), input), /completed T3/);
+  assert.throws(() => deconflict.parse({ ...input, prompt: "extra" }));
+  await assert.rejects(
+    reviews.deconflict(tracker, { ...input, version: version + 1 }),
+    /review changed/,
+  );
+  await assert.rejects(
+    reviews.deconflict(tracker, { ...input, tree: "b".repeat(40) }),
+    /branch or files/,
+  );
+  await assert.rejects(
+    reviews.deconflict(tracker, { ...input, main: "b".repeat(40) }),
+    /conflict changed/,
+  );
+  pull.mergeStateStatus = "CLEAN";
+  assert.equal((await reviews.preview(tracker, key, version)).conflict, undefined);
+  await assert.rejects(reviews.deconflict(tracker, input), /conflict changed/);
+  pull.mergeStateStatus = "DIRTY";
+  pull.headRefOid = "b".repeat(40);
+  await assert.rejects(reviews.deconflict(tracker, input), /differs/);
+  pull.headRefOid = input.head;
+  db.prepare("UPDATE settings SET options=?").run(JSON.stringify({ t3Enabled: false }));
+  await assert.rejects(reviews.deconflict(tracker, input), /Enable T3/);
+  db.prepare("UPDATE settings SET options='{}'").run();
+  const send = host.resolve;
+  host.resolve = async () => {
+    assert.throws(() => tracker.update({ key, version, changes: { title: "race" } }), /T3 request/);
+    throw new Error("T3 unavailable");
+  };
+  await assert.rejects(reviews.deconflict(tracker, input), /T3 unavailable/);
+  assert.equal(tracker.get(key).status, "In review");
+  assert.equal(tracker.get(key).prStatus, "Needs attention");
+  assert.equal(session(tracker, key)?.status, "completed");
+  host.resolve = (current, request, conflict) =>
+    resolveConflicts(current, request, conflict, async () =>
+      JSON.stringify({ thread: { threadId: current.thread, branch: "wrong", status: "completed" } }),
+    );
+  await assert.rejects(reviews.deconflict(tracker, input), /session changed/);
+  host.resolve = send;
+  writeFileSync(join(tree, "local.txt"), "unpublished\n");
+  const local = await reviews.preview(tracker, key, version);
+  assert.match(local.conflict?.blocked ?? "", /worktree changes/);
+  await assert.rejects(reviews.deconflict(tracker, { ...input, tree: local.tree }), /worktree changes/);
+  assert.deepEqual(actions, ["push", "create"]);
+});
+
+test("both conflicting tickets stay In progress across polls and restart, then return to separate reviewers", async (t) => {
+  const { db, tracker, key, version, input, reviews, collision, merged, actions, host, prompts, root } =
+    await conflicted(t);
+  function link(number: number, sha: string, repo = input.repo, merged = false) {
+    const item = tracker.create(
+      createIssue.parse({
+        title: `Peer PR #${number}`,
+        project: "KES",
+        status: merged ? "Done" : "In review",
+        assignee: "AI",
+        reviewer: "Second reviewer",
+      }),
+    );
+    const branch = `kestrel/${item.key.toLowerCase()}-11111111`;
+    db.prepare(
+      "INSERT INTO resolution_sessions(key,thread,status,branch,started) VALUES(?,?,'completed',?,?)",
+    ).run(item.key, `mcp:${item.key}`, branch, new Date().toISOString());
+    db.prepare(
+      "INSERT INTO pull_requests(key,repo,branch,number,sha,status,message) VALUES(?,?,?,?,?,?,'Previous state')",
+    ).run(item.key, repo, branch, number, sha, merged ? "Merged" : "Waiting");
+    return item;
+  }
+  const second = link(43, collision);
+  const unrelated = link(43, collision, "another/repo");
+  const done = link(40, merged, input.repo, true);
+  const plan = await reviews.preview(tracker, key, version);
+  assert.deepEqual(plan.conflict?.peers, [
+    { key: second.key, version: second.version, number: 43, head: collision },
+  ]);
+  await assert.rejects(reviews.deconflict(tracker, input), /affected issues changed/);
+  const group = { ...input, peers: plan.conflict.peers };
+  const send = host.resolve;
+  host.resolve = async () => {
+    throw new Error("offline");
+  };
+  await assert.rejects(reviews.deconflict(tracker, group), /offline/);
+  assert.equal(tracker.get(second.key).prStatus, "Waiting");
+  assert.equal(tracker.get(second.key).status, "In review");
+  assert.equal(db.prepare("SELECT sum(lease) AS leases FROM pull_requests").get()?.leases, 0);
+  host.resolve = send;
+  const old = session(tracker, second.key);
+  const originalPeer = JSON.stringify({ thread: { threadId: old?.thread, status: "completed" } });
+  let release!: (text: string) => void;
+  const pending = refreshSession(
+    tracker,
+    second.key,
+    () =>
+      new Promise((res) => {
+        release = res;
+      }),
+  );
+  await reviews.deconflict(tracker, group);
+  release(originalPeer);
+  await pending;
+  assert.ok(prompts[0].includes(second.key));
+  assert.ok(prompts[0].includes(collision));
+  assert.equal(tracker.get(unrelated.key).prStatus, "Waiting");
+  assert.equal(tracker.get(done.key).status, "Done");
+  reviews.pause(tracker, unrelated.key);
+  await reviews.poll();
+  assert.deepEqual(actions, ["push", "create", "send"]);
+  const reopened = openDatabase(join(root, "..", "db.sqlite"));
+  t.after(() => reopened.close());
+  const resumed = new Tracker(reopened, "team");
+  await refreshSession(resumed, second.key, async () => originalPeer);
+  for (const item of [input, second]) {
+    const i = resumed.get(item.key);
+    assert.equal(i.status, "In progress");
+    assert.equal(i.version, item.version + 1);
+    assert.equal(i.sessionStatus, "running");
+    assert.equal(i.resolvingKey, key);
+    assert.equal(i.prStatus, "Resolving");
+    assert.match(resumed.detail(item.key).events.at(-1)?.body ?? "", /Moved to In progress/);
+  }
+  assert.deepEqual(session(resumed, second.key), old);
+  await refreshSession(resumed, key, async () =>
+    JSON.stringify({ thread: { threadId: "mcp:example", branch: input.branch, status: "completed" } }),
+  );
+  for (const item of [input, second]) {
+    const i = resumed.get(item.key);
+    assert.equal(i.status, "In review");
+    assert.equal(i.prStatus, "Needs attention");
+    assert.equal(i.version, item.version + 2);
+    assert.equal(i.resolvingKey, null);
+  }
+  assert.equal(resumed.get(second.key).reviewer, "Second reviewer");
+  assert.equal(resumed.get(key).reviewer, "Reviewer");
+  assert.equal(resumed.state().alerts.length, 2);
+  assert.deepEqual(session(resumed, second.key), old);
+  await reviews.poll();
+  assert.deepEqual(actions, ["push", "create", "send"]);
+});
+
+test("upgrading a version 5 tracker preserves the existing PR, review and T3 session", (t) => {
+  const { root, db, tracker, key, branch, version } = setup(t);
+  db.prepare(
+    "INSERT INTO pull_requests(key,repo,branch,number,sha,status,message) VALUES(?,?,?,42,?,'Needs attention','Merge conflict')",
+  ).run(key, "example/project", branch, "e".repeat(40));
+  const before = tracker.get(key);
+  db.exec(
+    "DROP TABLE plans; ALTER TABLE pull_requests DROP COLUMN resolvingKey; ALTER TABLE issues DROP COLUMN modelOverride; ALTER TABLE resolution_sessions DROP COLUMN model; PRAGMA user_version=5",
+  );
+  const migrated = openDatabase(join(root, "..", "db.sqlite"));
+  try {
+    const restored = new Tracker(migrated, "team");
+    assert.deepEqual(restored.get(key), before);
+    assert.equal(restored.get(key).version, version);
+    assert.equal(session(restored, key)?.branch, branch);
+    assert.equal(migrated.prepare("PRAGMA user_version").get()?.user_version, 11);
+    assert.deepEqual(migrated.prepare("PRAGMA foreign_key_check").all(), []);
+  } finally {
+    migrated.close();
+  }
 });
 
 test("diff matches the exact review tree and rejects stale previews", async (t) => {

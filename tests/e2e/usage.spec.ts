@@ -46,12 +46,12 @@ test("Tokens navigates, filters, charts, exports and preserves the last report o
           json: example(Number(new URL(route.request().url()).searchParams.get("days"))),
         }),
   );
-  await page.goto("/");
+  await page.goto("/#/team/issues");
   const nav = page.locator(".aside-bottom button");
   await expect(nav.first()).toHaveText("Tokens");
   await expect(nav.nth(1)).toContainText("MCP server");
   await nav.first().click();
-  await expect(page).toHaveURL(/#\/hld\/tokens$/);
+  await expect(page).toHaveURL(/#\/team\/tokens$/);
   await expect(page.locator(".usage-metrics")).toContainText("20 of 30 turns priced");
   await expect(page.getByRole("progressbar", { name: "Codex 5-hour usage" })).toHaveAttribute(
     "value",
@@ -99,9 +99,9 @@ test("Tokens fits on a phone and offers an actionable empty state", async ({ pag
   await page.setViewportSize({ width: 390, height: 844 });
   let rich = false;
   await page.route("**/api/usage?*", (route) => route.fulfill({ json: example(rich ? 30 : 0) }));
-  await page.goto("/#/hld/tokens");
+  await page.goto("/#/team/tokens");
   await page.getByText("Manage projects").click();
-  await expect(page).toHaveURL(/#\/hld\/projects$/);
+  await expect(page).toHaveURL(/#\/team\/projects$/);
   rich = true;
   await page.goBack();
   await page.reload();
@@ -109,6 +109,6 @@ test("Tokens fits on a phone and offers an actionable empty state", async ({ pag
   await expect(page.getByText("67% used")).toBeVisible();
   expect(await page.locator(".usage").evaluate((e) => e.scrollWidth - e.clientWidth)).toBe(0);
   await page.getByText("Export CSV").scrollIntoViewIfNeeded();
-  expect((await request.get("/api/usage?workspace=hld&days=0")).status()).toBe(400);
+  expect((await request.get("/api/usage?workspace=team&days=0")).status()).toBe(400);
   expect((await request.get("/api/usage?workspace=personal&project=KES")).status()).toBe(404);
 });

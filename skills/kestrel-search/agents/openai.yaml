@@ -1,0 +1,9 @@
+interface:
+  display_name: "Kestrel Search"
+  short_description: "Find projects, tickets, blockers and review status"
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "kestrel"
+      description: "Local Kestrel issue tracker"
+      transport: "stdio"

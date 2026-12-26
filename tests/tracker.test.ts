@@ -19,12 +19,14 @@ import {
 import { Tracker } from "../src/server/tracker";
 import { removeWorktree, worktrees } from "../src/server/worktrees";
 import { createIssue, search } from "../src/shared/model";
+import { addTeam } from "./team";
 
 function setup(t: TestContext) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "kestrel-test-")));
   const db = openDatabase(join(dir, "state.sqlite"));
+  addTeam(db);
   initSessions(db);
-  const tracker = new Tracker(db, "hld");
+  const tracker = new Tracker(db, "team");
   tracker.clearExamples();
   t.after(() => {
     db.close();
@@ -63,7 +65,7 @@ test("durable issue edits are versioned, scoped and auditable", (t) => {
   assert.deepEqual(issue.labels, ["Bug"]);
   const other = openDatabase(join(dir, "state.sqlite"));
   t.after(() => other.close());
-  const agent = new Tracker(other, "hld", "AI · test");
+  const agent = new Tracker(other, "team", "AI · test");
   const updated = agent.update({ key: issue.key, version: 1, changes: { status: "In review" } });
   assert.equal(updated.title, issue.title);
   assert.throws(
@@ -78,6 +80,30 @@ test("durable issue edits are versioned, scoped and auditable", (t) => {
   assert.throws(() => create("bad", { parent: "KES-99999" }));
   assert.equal(Number(create("next").key.split("-")[1]), Number(issue.key.split("-")[1]) + 1);
 });
+test("archiving Done issues checks the whole batch and records each change", (t) => {
+  const { tracker, db, create } = setup(t);
+  const first = create("First", { status: "Done" });
+  const second = create("Second", { status: "Done", project: "WEB" });
+  const canceled = create("Canceled", { status: "Canceled" });
+  const ref = ({ key, version }: typeof first) => ({ key, version });
+  const archive = (last: typeof first) => tracker.archiveDone({ issues: [ref(first), ref(last)] });
+
+  assert.throws(() => archive(canceled), /no longer in Done/);
+  assert.throws(() => archive({ ...second, version: second.version + 1 }), /changed elsewhere/);
+  assert.throws(() => new Tracker(db, "personal").archiveDone({ issues: [ref(first)] }), /not found/);
+  assert.deepEqual(tracker.get(first.key), first);
+  assert.equal(tracker.detail(first.key).events.length, 1);
+
+  assert.deepEqual(archive(second), { archived: 2 });
+  for (const item of [first, second]) {
+    const { issue, events } = tracker.detail(item.key);
+    assert.equal(issue.archived, true);
+    assert.equal(issue.status, "Done");
+    assert.equal(issue.version, item.version + 1);
+    assert.equal(events.at(-1)?.body, "Archived this issue");
+  }
+  assert.deepEqual(tracker.get(canceled.key), canceled);
+});
 test("claims skip blocked work and cannot be repeated", (t) => {
   const { tracker, db, create } = setup(t);
   db.prepare("UPDATE settings SET options=?").run(JSON.stringify({ autoStart: false }));
@@ -89,7 +115,7 @@ test("claims skip blocked work and cannot be repeated", (t) => {
     /cycle/,
   );
   assert.equal(tracker.claim()?.issue.key, c.key);
-  assert.equal(new Tracker(db, "hld", "agent").claim(), null);
+  assert.equal(new Tracker(db, "team", "agent").claim(), null);
   tracker.update({ key: a.key, version: 1, changes: { status: "Done" } });
   assert.equal(tracker.claim()?.issue.key, b.key);
 });
@@ -151,6 +177,21 @@ test("one-way import ignores duplicates, follows source updates, respects local 
   assert.equal(importOne("Three").updated, 0);
   assert.equal(tracker.get(i.key).title, "Local");
 });
+test("issue model overrides the default and stays bound to the session", async (t) => {
+  const { tracker, fixture, create } = setup(t);
+  fixture();
+  const { key } = create("Choose model");
+  tracker.update({ key, version: 1, changes: { modelOverride: "claudeAgent/claude-sonnet-5-6" } });
+  await launch(tracker, key, 2, async (args) => {
+    if (args[1] === "list") return "[]";
+    assert.equal(args[args.indexOf("--provider") + 1], "claudeAgent");
+    assert.equal(args[args.indexOf("--model") + 1], "claude-sonnet-5-6");
+    assert.ok(!args.includes("--option"));
+    return JSON.stringify({ threadId: "test123", link: "https://app.t3.codes/test" });
+  });
+  assert.equal(tracker.get(key).sessionModel, "claudeAgent/claude-sonnet-5-6");
+  assert.throws(() => tracker.update({ key, version: 3, changes: { modelOverride: null } }), /linked/);
+});
 test("T3 accepts MCP-prefixed thread IDs and launches the exact model once", async (t) => {
   const { tracker, fixture, create } = setup(t);
   fixture();
@@ -164,7 +205,7 @@ test("T3 accepts MCP-prefixed thread IDs and launches the exact model once", asy
     if (args[1] === "list") return "[]";
     if (args[1] === "show") return JSON.stringify({ thread: { threadId, link, status: "completed" } });
     assert.ok(
-      args.includes("gpt-5.6-luna") && args.includes("--worktree") && message?.includes(issue.title),
+      args.includes("gpt-6.3-astra") && args.includes("--worktree") && message?.includes(issue.title),
     );
     launches++;
     return JSON.stringify({ threadId, link });
@@ -176,13 +217,43 @@ test("T3 accepts MCP-prefixed thread IDs and launches the exact model once", asy
   assert.equal(launches, 1);
   assert.equal((await refreshSession(tracker, issue.key, cli))?.status, "completed");
 });
+test("only the linked assistant reply is shown on a live session check", async (t) => {
+  const { tracker, fixture, create } = setup(t);
+  fixture();
+  const issue = create("Check the agent handoff");
+  const threadId = "mcp:local-test";
+  const link = "https://app.t3.codes/threads/test";
+  const launched = await launch(tracker, issue.key, issue.version, async (args) =>
+    args[1] === "list" ? "[]" : JSON.stringify({ threadId, link }),
+  );
+  assert.ok(launched);
+  const thread = { threadId, link, branch: launched.branch, status: "waiting" };
+  const check = (role: string, changes = {}) =>
+    refreshSession(tracker, issue.key, async () =>
+      JSON.stringify({
+        thread: { ...thread, ...changes },
+        messages: [{ role, text: "Check [file](/private/project/file.ts) before continuing?" }],
+      }),
+    );
+  const result = await check("assistant");
+  assert.equal(result?.status, "Waiting for input");
+  assert.equal(result?.reply, "Check [file] before continuing?");
+  assert.equal((await check("user"))?.reply, undefined);
+  assert.equal((await check("assistant", { branch: "another" }))?.reply, undefined);
+  assert.equal((await check("assistant", { threadId: "another" }))?.reply, undefined);
+  assert.equal(tracker.detail(issue.key).issue.comments, 0);
+  assert.equal(
+    tracker.detail(issue.key).events.some((e) => e.body.includes("continuing?")),
+    false,
+  );
+});
 test("T3 can recover a lost launch response by matching the exact worktree branch", async (t) => {
   const { tracker, fixture, create } = setup(t);
   fixture();
   const issue = create("Reconnect");
   const row = {
     title: `${issue.key} · Reconnect`,
-    model: "gpt-5.6-luna",
+    model: "gpt-6.3-astra",
     threadId: "mcp:abc123",
     branch: "",
     status: "running",

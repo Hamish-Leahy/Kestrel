@@ -1,9 +1,9 @@
 {
   "name": "kestrel-local",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "private": true,
   "license": "Apache-2.0",
-  "description": "Local issue and Git tracking for humans and agents",
+  "description": "Your local AI planning hub for ideas, issues, and codebase documentation",
   "type": "module",
   "engines": {
     "node": ">=24.15.0"
@@ -17,14 +17,18 @@
     "mcp": "node dist/mcp.mjs",
     "test": "node --import tsx --test tests/*.test.ts",
     "test:e2e": "playwright test",
+    "update:mac": "sh scripts/update.sh --local",
     "install:mac": "npm run build && node scripts/mac.mjs install",
     "uninstall:mac": "node scripts/mac.mjs uninstall",
     "backup": "node dist/backup.mjs",
-    "verify": "npm run check && npm test && npm run build && npm run test:e2e"
+    "verify": "npm run check && npm test && npm run build && npm run test:e2e",
+    "dmg:mac": "npm run build && node scripts/dmg.mjs",
+    "dmg:release": "npm run build && node scripts/dmg.mjs --release"
   },
   "dependencies": {
     "@fontsource-variable/inter": "5.3.2",
     "@modelcontextprotocol/sdk": "1.32.3",
+    "better-sqlite3-multiple-ciphers": "13.2.0",
     "lowlight": "3.3.0",
     "lucide-react": "1.96.0",
     "react": "19.3.1",

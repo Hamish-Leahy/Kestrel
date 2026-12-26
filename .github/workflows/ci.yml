@@ -39,4 +39,5 @@ jobs:
           persist-credentials: false
       - run: swiftc -swift-version 6 -warnings-as-errors -typecheck macos/main.swift
       - run: swiftc -typecheck macos/icon.swift
+      - run: swiftc -typecheck macos/installer.swift
       - run: plutil -lint macos/Info.plist

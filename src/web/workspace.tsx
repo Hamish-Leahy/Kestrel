@@ -12,15 +12,18 @@ import {
   Trash2,
 } from "lucide-react";
 import { useContext, useEffect, useState } from "react";
-import { closed, icons, type Project, type Repository, type State } from "../shared/model";
-import { DiscoveredRepos, RepositoryPicker } from "./discovery";
+import { closed, icons, type Plan, type Project, type Repository, type State } from "../shared/model";
+import { Connections } from "./connections";
+import { ChooseFolder, DiscoveredRepos, RepositoryPicker } from "./discovery";
 import { Dropdown } from "./dropdown";
+import { KindIcon } from "./item-types";
 import { LogoPicker } from "./logos";
 import { ProjectActions } from "./management";
 import { SettingsBody } from "./settings";
 import {
   api,
   CopyButton,
+  desktopSession,
   Empty,
   errorText,
   Modal,
@@ -302,6 +305,7 @@ export function ProjectForm({
             onChange={(e) => set({ ...value, path: e.target.value || null })}
           />
         </label>
+        <ChooseFolder kind="repository" pick={(path) => set((old) => ({ ...old, path }))} />
         <p className="helper">
           Use the absolute path to the repository root. Branch names, commit subjects and authors become
           available to connected MCP clients. Leave blank to disconnect.
@@ -446,12 +450,16 @@ export function GitActivity({
 export function CommandMenu({
   data,
   open,
+  openPlan,
+  newPlan,
   create,
   close,
   project,
 }: {
   data: State;
   open: (id: string) => void;
+  openPlan: (plan: Plan) => void;
+  newPlan: () => void;
   create: () => void;
   close: () => void;
   project: (p: string) => void;
@@ -464,6 +472,27 @@ export function CommandMenu({
     .sort((a, b) => Number(a.archived) - Number(b.archived) || b.updated.localeCompare(a.updated))
     .slice(0, 60);
   const results = [
+    ...data.plans
+      .filter((p) =>
+        [p.kind, p.title, p.description, p.criteria, p.project, p.horizon]
+          .join(" ")
+          .toLowerCase()
+          .includes(q),
+      )
+      .sort((a, b) => Number(a.archived) - Number(b.archived))
+      .slice(0, 30)
+      .map((p) => ({
+        id: `plan-${p.id}`,
+        render: (
+          <>
+            <KindIcon kind={p.kind} />
+            <small>{p.kind}</small>
+            <span className="truncate">{p.title}</span>
+            <small>{p.archived ? "Archived" : p.kind === "Documentation" ? "" : p.horizon}</small>
+          </>
+        ),
+        run: () => openPlan(p),
+      })),
     ...matches.map((i) => ({
       id: i.key,
       render: (
@@ -489,6 +518,16 @@ export function CommandMenu({
         run: () => project(p.key),
       })),
     {
+      id: "new-plan",
+      render: (
+        <>
+          <Plus size={16} />
+          New planning item
+        </>
+      ),
+      run: newPlan,
+    },
+    {
       id: "create",
       render: (
         <>
@@ -511,7 +550,7 @@ export function CommandMenu({
           data-focus
           aria-label="Search issues"
           value={query}
-          placeholder="Search issues, labels and projects…"
+          placeholder="Search plans, issues, labels and projects…"
           onChange={(e) => {
             setQuery(e.target.value);
             setActive(0);
@@ -532,7 +571,7 @@ export function CommandMenu({
         />
       </div>
       <div className="results">
-        {results.length === 1 && <p>No matches</p>}
+        {results.length === 2 && <p>No matches</p>}
         {results.map((r, idx) => (
           <button
             id={`match-${idx}`}
@@ -565,7 +604,7 @@ export function Preferences({
   const notice = useContext(Notice);
   const count = data.issues.filter((i) => i.example).length;
   useEffect(() => {
-    if (mcp)
+    if (mcp && !desktopSession)
       api(data.workspace, "config")
         .then((v) => setConfig(JSON.stringify(v, null, 2)))
         .catch((e) => setError(errorText(e)));
@@ -594,7 +633,9 @@ export function Preferences({
       close={close}
       kind={mcp ? "preferences" : "preferences advanced"}
     >
-      {mcp ? (
+      {mcp && desktopSession ? (
+        <Connections changed={refresh} />
+      ) : mcp ? (
         <>
           <h3>Connect a coding agent</h3>
           <p>
@@ -612,14 +653,18 @@ export function Preferences({
             <code>claim_next</code> in <strong>{data.workspace}</strong>.
           </p>
           <p>
-            Agents can search, edit and comment on issues, read Git metadata and follow activity. They
-            cannot connect a repository or execute Git commands through Kestrel.
+            Agents can organize plans, turn them into issues, comment on issues, read Git metadata and
+            follow activity. They cannot connect a repository or execute Git commands through Kestrel.
           </p>
         </>
       ) : (
         <SettingsBody data={data} close={close} refresh={refresh}>
           <h3>Local database</h3>
-          <p>Save a consistent SQLite snapshot of all workspaces on this Mac.</p>
+          <p>
+            Save a consistent SQLite snapshot of all workspaces on this Mac.{" "}
+            {desktopSession &&
+              "Backups use your database password. Quit Kestrel to lock the database and disconnect MCP clients."}
+          </p>
           <button className="control" onClick={snapshot}>
             <DatabaseBackup />
             Back up now
@@ -654,7 +699,7 @@ export function Preferences({
           )}
           <h3>Keyboard shortcuts</h3>
           <p>
-            <kbd>C</kbd> New issue　 <kbd>⌘ K</kbd> Search　 <kbd>Esc</kbd> Close
+            <kbd>N</kbd> New item　 <kbd>C</kbd> New issue　 <kbd>⌘ K</kbd> Search　 <kbd>Esc</kbd> Close
           </p>
         </SettingsBody>
       )}

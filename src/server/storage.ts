@@ -1,10 +1,24 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
-import { backup, DatabaseSync } from "node:sqlite";
+import { backup, DatabaseSync, type StatementSync } from "node:sqlite";
+
 import type { Draft } from "../shared/model";
 
-const installed = join(homedir(), "Library", "Application Support", "Kestrel");
+// Only the subset shared by Node SQLite and the encrypted desktop driver.
+export interface Database {
+  exec(sql: string): void;
+  prepare(sql: string): Pick<StatementSync, "get" | "all" | "run">;
+  close(): void;
+}
+
+export const desktop = process.argv.includes("--desktop");
+const installed = join(
+  homedir(),
+  "Library",
+  "Application Support",
+  desktop ? "Kestrel Desktop" : "Kestrel",
+);
 const useInstalled =
   process.env.KESTREL_DEV === "1" &&
   process.env.KESTREL_HOME === ".local/dev" &&
@@ -15,20 +29,25 @@ export const databaseFile = join(home, "kestrel.sqlite");
 export function openDatabase(path = databaseFile) {
   if (path === databaseFile) mkdirSync(home, { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(path);
+  initialize(db);
+  return db;
+}
+
+export function initialize(db: Database, encrypted = false, examples = false) {
   db.exec(
     "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL",
   );
   const { user_version } = db.prepare("PRAGMA user_version").get() ?? {};
-  if (user_version !== 5) {
+  if (user_version !== 11) {
     db.exec("PRAGMA foreign_keys=OFF");
     transaction(db, () => {
       const current = Number(db.prepare("PRAGMA user_version").get()?.user_version);
-      if (current > 5) throw new Error("Update Kestrel before opening this database");
+      if (current > 11) throw new Error("Update Kestrel before opening this database");
       if (current === 0) {
         db.exec(`
         CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1) STRICT;
         CREATE TABLE projects (
-          key TEXT PRIMARY KEY, workspace TEXT NOT NULL CHECK(workspace IN ('personal','hld')),
+          key TEXT PRIMARY KEY, workspace TEXT NOT NULL,
           name TEXT NOT NULL, icon TEXT NOT NULL, path TEXT, next INTEGER NOT NULL DEFAULT 1,
           UNIQUE(workspace,name)
         ) STRICT;
@@ -50,21 +69,21 @@ export function openDatabase(path = databaseFile) {
         PRAGMA user_version=1;
       `);
         db.prepare("INSERT INTO settings(id,name) VALUES(1,?)").run(
-          process.env.KESTREL_NAME?.trim() || userInfo().username,
+          encrypted ? "" : process.env.KESTREL_NAME?.trim() || userInfo().username,
         );
         const insert = db.prepare(
           "INSERT INTO projects(key,workspace,name,icon,path) VALUES(?,?,?,?,?)",
         );
-        insert.run("KES", "hld", "Kestrel", "kestrel", process.env.KESTREL_REPO || null);
-        insert.run("WEB", "hld", "HLD Web", "globe", null);
-        insert.run("INF", "hld", "Infrastructure", "layers", null);
         insert.run("PER", "personal", "Personal", "box", null);
-        if (process.env.KESTREL_EXAMPLES !== "0") seed(db);
+        if (!encrypted && process.env.KESTREL_REPO)
+          insert.run("KES", "personal", "Kestrel", "kestrel", process.env.KESTREL_REPO);
+        if (encrypted ? examples : process.env.KESTREL_EXAMPLES === "1") seed(db);
       }
       if (current < 2) {
         db.exec(`
           CREATE TABLE workspaces(id TEXT PRIMARY KEY,name TEXT COLLATE NOCASE UNIQUE NOT NULL,logo TEXT) STRICT;
-          INSERT INTO workspaces VALUES ('hld','HLD',NULL),('personal','Personal',NULL);
+          INSERT INTO workspaces VALUES ('personal','Personal',NULL);
+          INSERT INTO workspaces SELECT 'hld','HLD',NULL WHERE EXISTS(SELECT 1 FROM projects WHERE workspace='hld');
           ALTER TABLE settings ADD COLUMN options TEXT NOT NULL DEFAULT '{}';
           CREATE TABLE next_projects(key TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
             name TEXT NOT NULL, icon TEXT NOT NULL,path TEXT,next INTEGER NOT NULL DEFAULT 1,logo TEXT,archived INTEGER NOT NULL DEFAULT 0,
@@ -79,11 +98,15 @@ export function openDatabase(path = databaseFile) {
           PRAGMA user_version=2;
         `);
         db.prepare("UPDATE settings SET options=?").run(
-          JSON.stringify({
-            autoConnect: process.env.KESTREL_AUTO === "1",
-            github: process.env.KESTREL_GITHUB === "1",
-            roots: process.env.KESTREL_CODE_ROOT ? [process.env.KESTREL_CODE_ROOT] : undefined,
-          }),
+          JSON.stringify(
+            encrypted
+              ? { aiWrites: false, autoStart: false, t3Enabled: false }
+              : {
+                  autoConnect: process.env.KESTREL_AUTO === "1",
+                  github: process.env.KESTREL_GITHUB === "1",
+                  roots: process.env.KESTREL_CODE_ROOT ? [process.env.KESTREL_CODE_ROOT] : undefined,
+                },
+          ),
         );
         if (db.prepare("PRAGMA foreign_key_check").get())
           throw new Error("Migration failed the database relationship check");
@@ -121,13 +144,103 @@ export function openDatabase(path = databaseFile) {
           PRAGMA user_version=5;
         `);
       }
+      if (current < 6) {
+        db.exec(`
+          ALTER TABLE pull_requests ADD COLUMN resolvingKey TEXT REFERENCES issues(key) ON DELETE SET NULL;
+          PRAGMA user_version=6;
+        `);
+      }
+      if (current < 7) {
+        db.exec(`
+          CREATE TABLE plans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL REFERENCES workspaces(id),
+            project TEXT REFERENCES projects(key) ON DELETE SET NULL, kind TEXT NOT NULL,
+            title TEXT NOT NULL, description TEXT NOT NULL, criteria TEXT NOT NULL,
+            horizon TEXT NOT NULL, priority TEXT NOT NULL,
+            issue TEXT UNIQUE REFERENCES issues(key) ON DELETE SET NULL,
+            archived INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 1,
+            created TEXT NOT NULL, updated TEXT NOT NULL
+          ) STRICT;
+          CREATE INDEX workspace_plans ON plans(workspace,updated DESC);
+          CREATE INDEX project_plans ON plans(project);
+          PRAGMA user_version=7;
+        `);
+      }
+      if (current < 8) {
+        db.exec(`
+          ALTER TABLE plans ADD COLUMN createdBy TEXT NOT NULL DEFAULT 'You';
+          ALTER TABLE plans ADD COLUMN reviewSource TEXT;
+          UPDATE plans SET reviewSource='Code generator'
+            WHERE kind='Documentation' AND description GLOB 'Local snapshot of * at commit *. Scanned * tracked files, including * source files.*';
+          PRAGMA user_version=8;
+        `);
+      }
+      if (current < 9) {
+        db.exec(`
+          ALTER TABLE plans ADD COLUMN assignee TEXT NOT NULL DEFAULT 'Me'
+            CHECK(assignee IN ('Me','AI','Unassigned'));
+          UPDATE plans SET assignee='AI' WHERE createdBy!='You' AND reviewSource IS NOT NULL;
+          PRAGMA user_version=9;
+        `);
+      }
+      if (current < 10) {
+        if (current > 0 && encrypted) migrateStarterWorkspace(db);
+        if (db.prepare("PRAGMA foreign_key_check").get())
+          throw new Error("Migration failed the database relationship check");
+        db.exec("PRAGMA user_version=10");
+      }
+      if (current < 11)
+        db.exec(`
+       ALTER TABLE issues ADD COLUMN modelOverride TEXT;
+       ALTER TABLE resolution_sessions ADD COLUMN model TEXT NOT NULL DEFAULT 'codex/gpt-5.6-luna';
+       PRAGMA user_version=11;
+      `);
     });
     db.exec("PRAGMA foreign_keys=ON");
   }
-  return db;
 }
 
-export function transaction<T>(db: DatabaseSync, action: () => T): T {
+// Old desktop installers created three projects even when examples were declined.
+// Only remove an untouched, empty set. Keep IDs and links for populated workspaces.
+function migrateStarterWorkspace(db: Database) {
+  const starter = db
+    .prepare(`
+    SELECT 1 FROM workspaces WHERE id='hld' AND name='HLD' AND logo IS NULL
+      AND EXISTS (SELECT 1 FROM workspaces WHERE id='personal')
+      AND (SELECT count(*) FROM projects WHERE workspace='hld' AND path IS NULL
+        AND logo IS NULL AND archived=0 AND (key, name, icon) IN (
+          ('KES','Kestrel','kestrel'), ('WEB','HLD Web','globe'), ('INF','Infrastructure','layers')
+        ))=3
+  `)
+    .get();
+  if (!starter) return;
+  const used = db
+    .prepare(`
+    SELECT 1 WHERE EXISTS (SELECT 1 FROM projects WHERE workspace='hld'
+      AND (key NOT IN ('KES','WEB','INF') OR next<>1))
+      OR EXISTS (SELECT 1 FROM issues WHERE project IN ('KES','WEB','INF'))
+      OR EXISTS (SELECT 1 FROM plans WHERE workspace='hld')
+  `)
+    .get();
+  if (used) {
+    db.exec(`
+      UPDATE workspaces SET name='Work' WHERE id='hld'
+        AND NOT EXISTS (SELECT 1 FROM workspaces WHERE name='Work');
+      UPDATE projects SET name='Website' WHERE key='WEB'
+        AND NOT EXISTS (SELECT 1 FROM projects WHERE workspace='hld' AND name='Website' COLLATE NOCASE);
+    `);
+  } else {
+    db.exec(`
+      DELETE FROM projects WHERE workspace='hld';
+      DELETE FROM workspaces WHERE id='hld';
+      UPDATE settings SET options=json_set(options,'$.destination','personal')
+        WHERE json_extract(options,'$.destination')='hld';
+    `);
+  }
+  db.exec("UPDATE settings SET revision=revision+1");
+}
+
+export function transaction<T>(db: Database, action: () => T): T {
   db.exec("BEGIN IMMEDIATE");
   try {
     const result = action();
@@ -138,19 +251,22 @@ export function transaction<T>(db: DatabaseSync, action: () => T): T {
     throw error;
   }
 }
-export async function snapshot(db: DatabaseSync) {
+export async function snapshot(db: Database) {
   const dir = join(home, "backups");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const path = join(dir, `kestrel-${new Date().toISOString().replaceAll(":", "-")}.sqlite`);
-  await backup(db, path);
+  if (db instanceof DatabaseSync) await backup(db, path);
+  else {
+    // SQLite3MC inherits the active encryption key for VACUUM INTO.
+    db.prepare("VACUUM INTO ?").run(path);
+  }
   return path;
 }
 
-type Example = [string, string, Draft["status"], Draft["priority"], string, Draft["assignee"], string];
-function seed(db: DatabaseSync) {
+type Example = [string, Draft["status"], Draft["priority"], string, Draft["assignee"], string];
+function seed(db: Database) {
   const rows: Example[] = [
     [
-      "KES",
       "Build the MCP issue sync adapter",
       "In progress",
       "High",
@@ -159,7 +275,6 @@ function seed(db: DatabaseSync) {
       "Share issue state between the local tracker and connected coding agents. Refresh active views when a tool writes to SQLite.",
     ],
     [
-      "WEB",
       "Refresh the homepage navigation",
       "In progress",
       "Medium",
@@ -168,7 +283,6 @@ function seed(db: DatabaseSync) {
       "Review the mobile menu, keyboard focus and active page states.",
     ],
     [
-      "INF",
       "Fix intermittent CI timeouts",
       "In progress",
       "Urgent",
@@ -177,7 +291,6 @@ function seed(db: DatabaseSync) {
       "Capture a failing run and identify which step exceeds the job timeout.",
     ],
     [
-      "KES",
       "Add keyboard shortcuts to issue views",
       "In review",
       "Medium",
@@ -186,7 +299,6 @@ function seed(db: DatabaseSync) {
       "Support quick create, search and closing the current panel. Verify shortcuts while editing text.",
     ],
     [
-      "WEB",
       "Update brand colour tokens",
       "In review",
       "Low",
@@ -195,7 +307,6 @@ function seed(db: DatabaseSync) {
       "Group shared colours by role and verify contrast across light backgrounds.",
     ],
     [
-      "KES",
       "Link Git branches to issue IDs",
       "Todo",
       "High",
@@ -204,7 +315,6 @@ function seed(db: DatabaseSync) {
       "Match branch names and commit subjects to issue keys, including lowercase keys.",
     ],
     [
-      "WEB",
       "Fix layout shift on the contact page",
       "Todo",
       "High",
@@ -213,7 +323,6 @@ function seed(db: DatabaseSync) {
       "Reserve space for the form and check the layout on a narrow screen.",
     ],
     [
-      "INF",
       "Automate nightly database backups",
       "Todo",
       "Medium",
@@ -222,7 +331,6 @@ function seed(db: DatabaseSync) {
       "Define retention and test a restore before scheduling backups.",
     ],
     [
-      "KES",
       "Write the local setup guide",
       "Todo",
       "Low",
@@ -231,7 +339,6 @@ function seed(db: DatabaseSync) {
       "Document installation, local storage, agent setup and recovery.",
     ],
     [
-      "INF",
       "Review dependency update policy",
       "Backlog",
       "Medium",
@@ -240,7 +347,6 @@ function seed(db: DatabaseSync) {
       "Decide which updates require manual review.",
     ],
     [
-      "WEB",
       "Audit accessibility across landing pages",
       "Backlog",
       "Low",
@@ -249,7 +355,6 @@ function seed(db: DatabaseSync) {
       "Start with headings, focus indicators and form labels.",
     ],
     [
-      "KES",
       "Support saved issue filters",
       "Backlog",
       "None",
@@ -258,7 +363,6 @@ function seed(db: DatabaseSync) {
       "Let people pin common combinations of filters for each workspace.",
     ],
     [
-      "INF",
       "Document the deployment checklist",
       "Done",
       "Medium",
@@ -267,7 +371,6 @@ function seed(db: DatabaseSync) {
       "List the checks to perform before releasing a new version.",
     ],
     [
-      "WEB",
       "Resolve broken footer links",
       "Done",
       "Low",
@@ -277,7 +380,8 @@ function seed(db: DatabaseSync) {
     ],
   ];
   const time = new Date().toISOString();
-  for (const [project, title, status, priority, label, assignee, description] of rows) {
+  const project = "PER";
+  for (const [title, status, priority, label, assignee, description] of rows) {
     const key = allocate(db, project);
     db.prepare(`INSERT INTO issues(key,project,title,description,status,priority,assignee,labels,example,created,updated)
       VALUES(?,?,?,?,?,?,?,?,1,?,?)`).run(
@@ -297,7 +401,7 @@ function seed(db: DatabaseSync) {
     ).run(key, time);
   }
 }
-export function allocate(db: DatabaseSync, project: string) {
+export function allocate(db: Database, project: string) {
   const row = db
     .prepare("UPDATE projects SET next=next+1 WHERE key=? RETURNING next-1 AS num")
     .get(project);

@@ -17,14 +17,27 @@ import { createContext, type ReactNode, useContext, useEffect, useRef, useState 
 import { createPortal } from "react-dom";
 import type { Assignee, Priority, Project, Status, Workspace } from "../shared/model";
 
+// Keep the one-launch capability out of URLs, referrers, and persistent storage.
+if (location.hash.startsWith("#desktop=")) {
+  sessionStorage.setItem("kestrel.desktop", location.hash.slice("#desktop=".length));
+  history.replaceState(null, "", location.pathname);
+}
+export const desktopSession = sessionStorage.getItem("kestrel.desktop");
+
 export async function api<T>(space: Workspace, path: string, input?: unknown): Promise<T> {
+  const headers = new Headers();
+  if (desktopSession) headers.set("x-kestrel-session", desktopSession);
+  if (input !== undefined) {
+    headers.set("content-type", "application/json");
+    headers.set("x-kestrel", "local");
+  }
   const res = await fetch(
     `/api/${path}${path.includes("?") ? "&" : "?"}workspace=${space}`,
     input === undefined
-      ? {}
+      ? { headers }
       : {
           method: "POST",
-          headers: { "content-type": "application/json", "x-kestrel": "local" },
+          headers,
           body: JSON.stringify(input),
         },
   );
@@ -67,6 +80,24 @@ export function Avatar({ who }: { who: Assignee }) {
       ) : (
         <UserRound size={13} />
       )}
+    </span>
+  );
+}
+export function AgentStatus({ state, title }: { state: string; title?: string | null }) {
+  const attention = [
+    "Waiting for input",
+    "Launch failed",
+    "Stopped",
+    "Failed",
+    "Rate limited",
+    "Out of credits",
+    "Needs attention",
+    "Blocked",
+  ].includes(state);
+  const tone = attention ? "attention" : ["completed", "Merged"].includes(state) ? "complete" : "active";
+  return (
+    <span className="agent-status" data-tone={tone} title={title || undefined}>
+      {state.charAt(0).toUpperCase() + state.slice(1)}
     </span>
   );
 }
@@ -172,38 +203,59 @@ export function Label({ text }: { text: string }) {
     </span>
   );
 }
-export function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
+export function CopyButton({
+  text,
+  label = "Copy",
+  showLabel = false,
+}: {
+  text: string;
+  label?: string;
+  showLabel?: boolean;
+}) {
   const notice = useContext(Notice);
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1600);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
   return (
     <button
-      className="icon"
+      type="button"
+      className={showLabel ? "control" : "icon"}
       title={label}
       aria-label={label}
       onClick={async () => {
         try {
           await navigator.clipboard.writeText(text);
+          setCopied(true);
           notice("Copied to clipboard");
         } catch {
           notice("Clipboard unavailable");
         }
       }}
     >
-      <Copy />
+      {copied ? <Check /> : <Copy />}
+      {showLabel && (copied ? "Copied" : label)}
     </button>
   );
 }
 
 export function Popup({
   label,
+  description,
   trigger,
   children,
   className = "control",
+  popupClassName = "",
   align = "left",
 }: {
   label: string;
+  description?: string;
   trigger: ReactNode;
   children: (close: () => void) => ReactNode;
   className?: string;
+  popupClassName?: string;
   align?: "left" | "right";
 }) {
   const [open, setOpen] = useState(false);
@@ -252,6 +304,7 @@ export function Popup({
     <>
       <button
         aria-label={label}
+        aria-description={description}
         title={label}
         ref={anchor}
         aria-expanded={open}
@@ -265,7 +318,7 @@ export function Popup({
       </button>
       {open &&
         createPortal(
-          <fieldset ref={box} className="popup" aria-label={label}>
+          <fieldset ref={box} className={`popup ${popupClassName}`} aria-label={label}>
             {children(() => setOpen(false))}
           </fieldset>,
           anchor.current?.closest("dialog") ?? document.body,
@@ -291,12 +344,16 @@ export function Choice({
 }
 export function Modal({
   title,
+  label,
+  actions,
   close,
   children,
   kind = "",
   footer,
 }: {
   title: ReactNode;
+  label?: string;
+  actions?: ReactNode;
   close: () => void;
   children: ReactNode;
   kind?: string;
@@ -312,6 +369,7 @@ export function Modal({
   return (
     <dialog
       ref={ref}
+      aria-label={label}
       className={kind}
       onCancel={(e) => {
         e.preventDefault();
@@ -324,6 +382,7 @@ export function Modal({
       <div className="modal-inner">
         <header>
           <h2>{title}</h2>
+          {actions}
           <button aria-label="Close" className="icon" onClick={close}>
             <X />
           </button>

@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
-import type { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { type Project, project, type Status, type SyncReport } from "../shared/model";
+import { defaultWorkspace, type Project, project, type Status, type SyncReport } from "../shared/model";
 import { discovery } from "./discovery";
 import { git, repoRoot } from "./git";
+import type { Database } from "./storage";
 import { allocate, transaction } from "./storage";
 import { Tracker } from "./tracker";
 
@@ -140,7 +140,7 @@ function empty(): SyncReport {
 export class Synchronizer {
   report: SyncReport = empty();
   pending?: Promise<SyncReport>;
-  constructor(private db: DatabaseSync) {}
+  constructor(private db: Database) {}
   sync() {
     this.pending ??= this.perform().finally(() => {
       this.pending = undefined;
@@ -151,7 +151,7 @@ export class Synchronizer {
     const report = empty();
     this.report = report;
     report.running = true;
-    const options = new Tracker(this.db, "hld").options();
+    const options = new Tracker(this.db, defaultWorkspace).options();
     const tracker = new Tracker(this.db, options.destination);
     try {
       if (options.autoConnect) {

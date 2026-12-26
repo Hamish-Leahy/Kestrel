@@ -1,5 +1,33 @@
 import { z } from "zod";
 
+export const displayName = z.string().trim().min(1, "Enter your name").max(60);
+export const databasePassword = z
+  .string()
+  .min(12, "Use at least 12 characters")
+  .max(256)
+  .refine((value) => value.trim().length > 0 && !value.includes("\0"), "Choose a non-blank password");
+export const setupAction = z.discriminatedUnion("action", [
+  z.strictObject({
+    action: z.literal("create"),
+    password: databasePassword,
+    examples: z.boolean().default(false),
+  }),
+  z.strictObject({ action: z.literal("unlock"), password: databasePassword }),
+  z.strictObject({ action: z.literal("finish"), name: displayName }),
+  z.strictObject({ action: z.literal("access"), enabled: z.boolean() }),
+  z.strictObject({ action: z.literal("install"), client: z.enum(["claude", "gemini", "chatgpt"]) }),
+]);
+export type SetupAction = z.infer<typeof setupAction>;
+export type McpConfig = { command: string; args: string[]; env?: Record<string, string> };
+export interface SetupState {
+  stage: "create" | "unlock" | "profile" | "ready";
+  database: string;
+  enabled: boolean;
+  clients: string[];
+  config?: McpConfig;
+}
+
+export const defaultWorkspace = "personal";
 export const workspace = z.string().regex(/^[a-z][a-z0-9-]{0,47}$/);
 export const logo = z
   .string()
@@ -51,9 +79,105 @@ export const issueFields = z
   })
   .strict();
 export const createIssue = issueFields.extend({ project: projectKey });
+export const roadmapKinds = ["Idea", "Feature", "Task", "Bug", "Research", "Note"] as const;
+export const planKinds = [...roadmapKinds, "Documentation"] as const;
+export const itemType = z.enum(["Issue", ...planKinds]);
+export type ItemType = z.infer<typeof itemType>;
+export const horizons = ["Now", "Next", "Later"] as const;
+export const createPlan = z.strictObject({
+  kind: z.enum(planKinds).default("Idea"),
+  assignee: assignee.default("Me"),
+  title: issueFields.shape.title,
+  description: z.string().trim().max(40000).default(""),
+  criteria: z.string().trim().max(8000).default(""),
+  horizon: z.enum(horizons).default("Later"),
+  priority: priority.default("None"),
+  project: projectKey.nullable().default(null),
+});
+export const planId = z.number().int().positive();
+export const planVersion = z.strictObject({ id: planId, version: z.number().int().positive() });
+// Unwrap defaults so partial changes never reset fields the caller omitted.
+export const planChanges = z
+  .strictObject({
+    kind: z.enum(planKinds).optional(),
+    assignee: assignee.optional(),
+    title: issueFields.shape.title.optional(),
+    description: createPlan.shape.description.unwrap().optional(),
+    criteria: createPlan.shape.criteria.unwrap().optional(),
+    horizon: z.enum(horizons).optional(),
+    priority: priority.optional(),
+    project: projectKey.nullable().optional(),
+    archived: z.boolean().optional(),
+  })
+  .refine((value) => Object.keys(value).length > 0, "Provide at least one change");
+export const updatePlan = planVersion.extend({ changes: planChanges });
+export const promotePlan = planVersion.extend({ project: projectKey });
+export const searchPlans = z.strictObject({
+  query: z.string().trim().max(300).optional(),
+  needsReview: z.boolean().optional(),
+  assignee: assignee.optional(),
+  kind: z.enum(planKinds).optional(),
+  horizon: z.enum(horizons).optional(),
+  project: projectKey.optional(),
+  includeArchived: z.boolean().default(false),
+  limit: z.number().int().min(1).max(100).default(30),
+  offset: z.number().int().nonnegative().default(0),
+});
+export type PlanDraft = z.infer<typeof createPlan>;
+export type PlanKind = PlanDraft["kind"];
+export type Horizon = PlanDraft["horizon"];
+export interface Plan extends PlanDraft {
+  id: number;
+  createdBy: string;
+  reviewSource: string | null;
+  version: number;
+  archived: boolean;
+  issue: string | null;
+  created: string;
+  updated: string;
+}
+export const issueStage = { Now: "In progress", Next: "Todo", Later: "Backlog" } as const;
+export function planDescription(plan: PlanDraft) {
+  return [plan.description, plan.criteria && `## Acceptance criteria\n\n${plan.criteria}`]
+    .filter(Boolean)
+    .join("\n\n");
+}
+export const providers = [
+  {
+    id: "codex",
+    name: "Codex",
+    models: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.6-luna"],
+  },
+  {
+    id: "codex_2",
+    name: "Codex 2",
+    models: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
+  },
+  {
+    id: "claudeAgent",
+    name: "Claude Code",
+    models: ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"],
+  },
+  { id: "cursor", name: "Cursor", models: ["default", "composer-2.5", "grok-4.7"] },
+  {
+    id: "antigravity",
+    name: "Antigravity",
+    models: ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"],
+  },
+];
+export const models = providers.flatMap((p) =>
+  p.models.map((model) => ({ value: `${p.id}/${model}`, label: `${p.name} · ${model}` })),
+);
+const modelSelection = z
+  .string()
+  .refine((value) => models.some((m) => m.value === value), "Choose a supported provider and model");
+export function modelLabel(value: string) {
+  return models.find((m) => m.value === value)?.label ?? value;
+}
 export const changes = z
   .strictObject({
     title: issueFields.shape.title.optional(),
+    modelOverride: modelSelection.nullable().optional(),
     description: issueFields.shape.description.unwrap().optional(),
     status: status.optional(),
     priority: priority.optional(),
@@ -71,6 +195,31 @@ export const updateIssue = z.strictObject({
   version: z.number().int().positive(),
   changes,
 });
+const issueRef = updateIssue.pick({ key: true, version: true });
+export const archiveDone = z.strictObject({ issues: z.array(issueRef).min(1) });
+const stopKind = z.enum(["queue", "claim", "merge", "session"]);
+export const issueBatch = z
+  .discriminatedUnion("action", [
+    archiveDone.extend({ action: z.enum(["archive", "restore"]) }),
+    archiveDone.extend({ action: z.literal("delete"), confirmation: z.string() }),
+    z.strictObject({
+      action: z.literal("stop"),
+      issues: z.array(issueRef.extend({ target: stopKind })).min(1),
+    }),
+  ])
+  .refine(({ issues }) => new Set(issues.map((i) => i.key)).size === issues.length, "Duplicate issue")
+  .refine(
+    (batch) => batch.action !== "delete" || batch.confirmation === `DELETE ${batch.issues.length}`,
+    "Type the full confirmation",
+  );
+export type IssueBatch = z.infer<typeof issueBatch>;
+export type StopTarget = Extract<IssueBatch, { action: "stop" }>["issues"][number];
+export type StopResult = { authorize: string } | { failures: { key: string; message: string }[] };
+const alertId = z.number().int().positive();
+export const readAlert = z.union([
+  z.strictObject({ id: alertId, seen: z.boolean().optional() }),
+  z.strictObject({ ids: z.array(alertId).min(1) }),
+]);
 export const comment = z.strictObject({ key: issueKey, body: z.string().trim().min(1).max(20000) });
 export const project = z.strictObject({
   key: projectKey,
@@ -107,13 +256,41 @@ export interface Issue extends Draft {
   agent: string | null;
   comments: number;
   source: string | null;
+  modelOverride?: string | null;
+  sessionModel?: string | null;
   sessionStatus?: string | null;
   jobStatus?: string | null;
   jobError?: string | null;
-  prStatus?: "Publishing" | "Waiting" | "Needs attention" | "Merged" | null;
+  prStatus?: "Publishing" | "Waiting" | "Needs attention" | "Resolving" | "Merged" | null;
   prMessage?: string | null;
   prNumber?: number | null;
   prRepo?: string | null;
+  resolvingKey?: string | null;
+}
+export function stopTarget(i: Issue): StopTarget["target"] | undefined {
+  if (i.prStatus === "Waiting") return "merge";
+  if (
+    i.sessionStatus &&
+    ["running", "starting", "preparing", "queued", "Waiting for input"].includes(i.sessionStatus)
+  )
+    return "session";
+  if (i.jobStatus === "Queued") return "queue";
+  if (!i.sessionStatus && i.agent) return "claim";
+}
+export function removalBlock(i: Issue) {
+  if (i.jobStatus === "Starting" || i.sessionStatus === "Starting")
+    return `${i.key} is starting. Wait for T3 to connect and retry.`;
+  if (i.prStatus === "Publishing") return `Wait for ${i.key} to finish publishing.`;
+  if (i.prStatus === "Waiting" || stopTarget(i) === "session")
+    return `Use Force stop on ${i.key} before archiving or deleting this selection.`;
+}
+export interface MergeConflict {
+  main: string;
+  files: string[];
+  pulls: { number: number; title: string; state: "OPEN" | "MERGED"; sha: string; files: string[] }[];
+  peers: Deconflict["peers"];
+  partial: boolean;
+  blocked?: string;
 }
 export interface ReviewPlan {
   repo: string;
@@ -125,6 +302,7 @@ export interface ReviewPlan {
   stats: string;
   title: string;
   body: string;
+  conflict?: MergeConflict;
 }
 export const approval = z.strictObject({
   key: issueKey,
@@ -143,6 +321,18 @@ export const approval = z.strictObject({
   body: z.string().trim().min(1).max(60000),
 });
 export type Approval = z.infer<typeof approval>;
+export const deconflict = approval.omit({ title: true, body: true }).extend({
+  number: z.number().int().positive(),
+  main: approval.shape.head,
+  peers: z
+    .array(
+      approval.pick({ key: true, version: true, head: true }).extend({
+        number: z.number().int().positive(),
+      }),
+    )
+    .max(50),
+});
+export type Deconflict = z.infer<typeof deconflict>;
 export interface Event {
   id: number;
   key: string;
@@ -172,11 +362,15 @@ export interface State {
   spaces: SpaceInfo[];
   options: Options;
   archivedProjects: Project[];
+  archivedProjectItems: { project: string; kind: ItemType; title: string; key: string | null }[];
   projects: Project[];
+  plans: Plan[];
   issues: Issue[];
   name: string;
   revision: number;
   alerts: ReviewAlert[];
+  recentAlerts: ReviewAlert[];
+  alertCursor: number;
 }
 export interface Detail {
   issue: Issue;
@@ -208,6 +402,8 @@ export interface Discovery {
 }
 
 export const preferences = z.object({
+  defaultModel: modelSelection.default("codex/gpt-6.3-astra"),
+  lastItemType: itemType.optional(),
   t3Enabled: z.boolean().default(true),
   autoStart: z.boolean().default(true),
   reviewers: z.string().max(1200).default(""),
@@ -237,11 +433,12 @@ export const preferences = z.object({
     .max(16)
     .default(["~/Desktop/Code"]),
   autoConnect: z.boolean().default(false),
-  destination: workspace.default("hld"),
+  destination: workspace.default(defaultWorkspace),
   github: z.boolean().default(false),
   includeClosed: z.boolean().default(true),
   interval: z.number().int().min(1).max(1440).default(15),
   gitLimit: z.number().int().min(10).max(500).default(150),
+  desktopMcp: z.boolean().default(false),
   aiWrites: z.boolean().default(true),
   aiClaims: z.boolean().default(true),
 });
@@ -259,11 +456,16 @@ export interface SyncReport {
 export interface ReviewAlert {
   id: number;
   key: string;
+  title: string;
+  status: Status;
   workspace: string;
   message: string;
   time: string;
 }
 export interface Session {
+  model: string;
+  /** Only returned on a live T3 check. Never stored as an issue comment. */
+  reply?: string;
   reason?: string | null;
   key: string;
   thread: string | null;

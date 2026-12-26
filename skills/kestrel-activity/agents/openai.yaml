@@ -1,0 +1,9 @@
+interface:
+  display_name: "Kestrel Activity"
+  short_description: "Summarize issue events and linked Git activity"
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "kestrel"
+      description: "Local Kestrel issue tracker"
+      transport: "stdio"
