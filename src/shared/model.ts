@@ -272,3 +272,16 @@ export interface Session {
   status: string;
   link: string | null;
 }
+
+export const worktreeRemoval = z.object({
+  project: projectKey,
+  path: z.string().min(1),
+  head: z.string().regex(/^[a-f0-9]{40,64}$/),
+  branch: z.string().min(1),
+  identity: z.string().min(1),
+});
+export type Worktree = z.infer<typeof worktreeRemoval> & {
+  bytes: number | null;
+  activity: number | null;
+  protection: string;
+};
