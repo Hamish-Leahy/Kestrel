@@ -6,6 +6,7 @@ import {
   approval,
   comment,
   createIssue,
+  diffRequest,
   issueKey,
   preferences,
   project,
@@ -15,7 +16,7 @@ import {
   workspace,
 } from "../shared/model";
 import { discovery } from "./discovery";
-import { extractKeys, repoLogos, repoRoot, repositories } from "./git";
+import { extractKeys, linkedDiff, repoLogos, repoRoot, repositories } from "./git";
 import { Reviews } from "./reviews";
 import { home, openDatabase, snapshot } from "./storage";
 import { Synchronizer } from "./sync";
@@ -129,6 +130,11 @@ async function dispatch(req: IncomingMessage, url: URL) {
     switch (path) {
       case "/api/remove-worktree":
         return removeWorktree(service, input);
+
+      case "/api/diff": {
+        const request = diffRequest.parse(input);
+        return request.type === "review" ? reviews.diff(service, request) : linkedDiff(service, request);
+      }
       case "/api/review-preview": {
         const { key, version } = approval.pick({ key: true, version: true }).parse(input);
         return reviews.preview(service, key, version);

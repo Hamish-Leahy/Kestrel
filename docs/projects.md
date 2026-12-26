@@ -16,3 +16,9 @@ Open **Git activity → Worktrees** and choose a repository. The largest checkou
 **Possibly abandoned** marks eligible checkouts whose folder, Git HEAD and available HEAD log have not changed in 30 days. Editors and other tools can still be using them. Check the path and close any active processes before choosing **Remove**.
 
 Kestrel checks the checkout again when you confirm. It blocks removal of the main checkout, connected repositories, locked or detached worktrees, active Kestrel sessions, and checkouts with local changes, untracked files or ignored files. Removal permanently deletes the checkout through Git and keeps the branch and commits.
+
+## Review changes
+
+Open an issue and select **View diff** beside a linked branch or commit under **Git**. Commits compare against their first parent. Branches compare against their common ancestor with main or the default branch. In a T3 review, **View diff** includes the uncommitted changes in the review preview.
+
+Choose a file and use the comment button beside a line to leave feedback. Comments appear in **Activity** and beside the line when you reopen the same comparison. They stay in Kestrel and do not publish to GitHub. The viewer accepts up to 4 MiB of Git output and displays patches of up to 5,000 lines per file.

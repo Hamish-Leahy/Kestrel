@@ -1,15 +1,16 @@
 import { ArrowUpRight, GitMerge, GitPullRequest, RefreshCw } from "lucide-react";
 import { useContext, useEffect, useState } from "react";
-import type { Issue, ReviewPlan } from "../shared/model";
+import type { DiffRequest, Issue, ReviewPlan } from "../shared/model";
 import { api, errorText, Notice } from "./ui";
 
 interface Props {
+  showDiff: (request: DiffRequest) => void;
   issue: Issue;
   workspace: string;
   refresh: () => Promise<void>;
   refreshGit: () => Promise<void>;
 }
-export function Review({ issue, workspace, refresh, refreshGit }: Props) {
+export function Review({ showDiff, issue, workspace, refresh, refreshGit }: Props) {
   const { key, version, prStatus, prNumber, prRepo, prMessage } = issue;
   const [plan, setPlan] = useState<ReviewPlan>();
   const [reload, retry] = useState(0);
@@ -138,6 +139,21 @@ export function Review({ issue, workspace, refresh, refreshGit }: Props) {
               ))}
             </ul>
           </details>
+          <button
+            className="control"
+            onClick={() =>
+              showDiff({
+                type: "review",
+                key,
+                version,
+                base: plan.base,
+                tree: plan.tree,
+                head: plan.head,
+              })
+            }
+          >
+            View diff
+          </button>
           {!prNumber && (
             <details>
               <summary>Preview and edit PR details</summary>

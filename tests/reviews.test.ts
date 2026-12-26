@@ -245,3 +245,14 @@ test("a failed GitHub POST preserves an edited draft and recovers the exact comm
   assert.deepEqual(actions, ["push", "merge"]);
   assert.equal(tracker.get(key).status, "Done");
 });
+
+test("diff matches the exact review tree and rejects stale previews", async (t) => {
+  const { reviews, tracker, tree, preview, git } = setup(t);
+  const request = { ...(await preview()), type: "review" as const };
+  const diff = await reviews.diff(tracker, request);
+  assert.equal(diff.target, request.tree);
+  assert.match(diff.files.find((file) => file.path === "new file.txt")?.patch ?? "", /\+new/);
+  assert.equal(git(tree, "diff", "--cached", "--name-only"), "");
+  writeFileSync(join(tree, "new file.txt"), "later");
+  await assert.rejects(reviews.diff(tracker, request), /Reload the review/);
+});
