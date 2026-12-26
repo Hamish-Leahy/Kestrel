@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { z } from "zod";
 import { defaultWorkspace, type Project, project, type Status, type SyncReport } from "../shared/model";
+import { truncate } from "../shared/text";
 import { discovery } from "./discovery";
 import { git, repoRoot } from "./git";
 import type { Database } from "./storage";
@@ -78,11 +79,11 @@ export function ingest(tracker: Tracker, p: Project, slug: string, issues: Remot
           "SELECT key,version,sourceVersion,status,title,description,labels FROM issues WHERE source=? AND project=?",
         )
         .get(source, p.key);
-      const title = raw.title.trim().slice(0, 240) || `GitHub issue #${raw.number}`;
-      const description = (raw.body ?? "").slice(0, 50000);
+      const title = truncate(raw.title.trim(), 240) || `GitHub issue #${raw.number}`;
+      const description = truncate(raw.body ?? "", 50000);
       const status: Status = raw.state === "CLOSED" ? "Done" : "Todo";
       const labels = JSON.stringify(
-        raw.labels.nodes.map((l) => l.name.trim().slice(0, 32)).filter(Boolean),
+        raw.labels.nodes.map((l) => truncate(l.name.trim(), 32)).filter(Boolean),
       );
       if (!old) {
         if (db.prepare("SELECT 1 FROM issues WHERE source=?").get(source)) continue;
