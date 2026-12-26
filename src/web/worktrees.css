@@ -1,0 +1,473 @@
+.tree-tools,
+.tree-metrics,
+.tree-metrics > span,
+.tree-controls,
+.tree-card-header,
+.tree-card-body > div,
+.tree-size,
+.tree-list .worktree-row,
+.tree-list .grow > div,
+.tree-detail > div,
+.tree-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tree-tools {
+  margin-bottom: 16px;
+  flex: none;
+}
+.tree-metrics {
+  color: var(--detail);
+  font-size: 12.5px;
+  white-space: nowrap;
+  gap: 15px;
+  margin-right: auto;
+  font-variant-numeric: tabular-nums;
+}
+.tree-metrics > span {
+  gap: 5px;
+}
+.tree-metrics strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+.tree-metrics button[aria-pressed] {
+  padding: 6px 7px;
+  margin: 0 -7px;
+  border-radius: 6px;
+}
+.tree-metrics button[aria-pressed]:hover,
+.tree-metrics button[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--tint);
+}
+.tree-metrics button.icon {
+  margin-left: -12px;
+}
+.tree-info {
+  padding: 10px;
+  line-height: 1.55;
+  font-size: 13px;
+}
+.tree-info p {
+  margin-top: 8px;
+  color: var(--muted);
+}
+.tree-tools .git-query {
+  max-width: 245px;
+}
+.tree-tools .dropdown {
+  height: 34px;
+  max-width: 170px;
+}
+.tree-tools .segments button {
+  font-size: 12.5px;
+  padding: 0 10px;
+}
+.tree-board {
+  flex: 1;
+  position: relative;
+  min-height: 0;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  border-radius: 13px;
+  overflow: hidden;
+  isolation: isolate;
+}
+.tree-canvas {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  background-image: radial-gradient(circle, var(--dots) 1px, transparent 1.15px);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.tree-canvas:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: inherit;
+}
+.tree-canvas:active {
+  cursor: grabbing;
+}
+.tree-plane {
+  transform-origin: top left;
+  position: absolute;
+}
+.tree-wires {
+  position: absolute;
+  overflow: visible;
+  pointer-events: none;
+}
+.tree-board [data-kind="repository"] {
+  --color: var(--accent);
+}
+.tree-board [data-kind="tree"] {
+  --color: var(--branch);
+  --port: url(#port-tree);
+}
+.tree-board [data-kind="commit"] {
+  --color: var(--commit);
+  --port: url(#port-commit);
+}
+.tree-wires path {
+  stroke: color-mix(in srgb, var(--color) 68%, var(--canvas));
+  fill: none;
+  stroke-width: 2;
+  stroke-linejoin: round;
+  marker-start: var(--port);
+  marker-end: var(--port);
+}
+.tree-wires path[data-active="true"] {
+  stroke: var(--color);
+  stroke-width: 2.5;
+}
+.tree-wires circle {
+  fill: var(--surface);
+  stroke: var(--color);
+  stroke-width: 2;
+}
+.tree-card {
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+  position: absolute;
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--color) 18%, var(--line));
+  border-radius: 12px;
+  box-shadow:
+    0 2px 4px #1427500a,
+    0 6px 18px #1427500a;
+  font-size: 12px;
+  color: var(--detail);
+}
+.tree-card:is(:focus-within, [data-active="true"]) {
+  z-index: 1;
+  border-color: var(--color);
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--color) 14%, transparent),
+    0 6px 18px #14275012;
+}
+.tree-card-header {
+  height: 39px;
+  color: var(--color);
+  background: color-mix(in srgb, var(--color) 8%, var(--surface));
+  padding: 0 13px;
+  border-radius: 11px 11px 0 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--color) 13%, var(--surface));
+  font-weight: 610;
+  font-size: 12.5px;
+}
+.tree-card-header .push {
+  opacity: 0.62;
+}
+.tree-card-body {
+  display: grid;
+  grid-template-rows: 31px 39px 1fr;
+  height: calc(100% - 39px);
+  padding: 9px 14px 0;
+  gap: 3px;
+}
+.tree-card-body > div {
+  min-width: 0;
+}
+.tree-card-body.worktree-row {
+  grid-template-rows: 21px 21px 30px 1fr;
+  gap: 2px;
+}
+.tree-directory {
+  font-size: 11.5px;
+}
+.tree-card-foot time {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  white-space: nowrap;
+}
+.tree-card-body .tree-card-foot time + .icon {
+  margin-left: 0;
+}
+.tree-card-body > div:first-child {
+  color: var(--ink);
+  font-size: 16px;
+  letter-spacing: -0.025em;
+}
+.tree-card-body strong,
+.tree-name {
+  font-weight: 610;
+}
+.tree-name {
+  color: var(--ink);
+  text-align: left;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.tree-name:hover {
+  color: var(--branch);
+  text-decoration: underline;
+}
+.tree-card-body code {
+  font-size: 15px;
+  font-weight: 600;
+}
+.tree-card-body .icon {
+  width: 24px;
+  height: 24px;
+  margin-left: auto;
+  margin-right: -4px;
+}
+.tree-card-body .icon svg {
+  width: 14px;
+  height: 14px;
+}
+.tree-card-body .tree-subject {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+  line-height: 1.45;
+}
+.tree-card-body .git-status {
+  min-width: 0;
+}
+.tree-card-body:not(.worktree-row) .git-status {
+  margin-left: auto;
+}
+.tree-card-foot {
+  justify-content: space-between;
+  border-top: 1px solid var(--line);
+  margin-top: 5px;
+  font-size: 11.5px;
+}
+.tree-card .git-link {
+  color: var(--color);
+  white-space: nowrap;
+  font-size: 12px;
+  gap: 5px;
+}
+.tree-size {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  gap: 5px;
+}
+.tree-card .tree-size {
+  margin-left: auto;
+}
+.worktree-row button[aria-label="Remove"]:enabled:hover {
+  color: var(--danger);
+}
+.tree-overview {
+  position: absolute;
+  bottom: 68px;
+  left: 16px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: var(--tool-shadow);
+  cursor: crosshair;
+  padding: 8px;
+}
+.tree-overview svg {
+  width: 96px;
+  height: 118px;
+}
+.tree-overview rect {
+  fill: var(--color);
+  fill-opacity: 0.42;
+}
+.tree-overview .tree-window {
+  fill: var(--branch);
+  fill-opacity: 0.08;
+  stroke: var(--branch);
+  stroke-width: 1.5px;
+  vector-effect: non-scaling-stroke;
+}
+.tree-controls {
+  position: absolute;
+  bottom: 16px;
+  left: 16px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: var(--tool-shadow);
+  padding: 4px;
+  gap: 1px;
+  color: var(--detail);
+}
+.tree-controls button {
+  height: 31px;
+  min-width: 31px;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 560;
+  border-radius: 6px;
+}
+.tree-controls button:nth-child(2) {
+  width: 50px;
+  color: var(--ink);
+}
+.tree-controls button:hover {
+  background: var(--soft);
+  color: var(--ink);
+}
+.tree-controls i {
+  height: 18px;
+  width: 1px;
+  margin: 0 5px;
+  background: var(--line);
+}
+.tree-controls svg {
+  width: 16px;
+  height: 16px;
+}
+.tree-hint {
+  position: absolute;
+  bottom: 22px;
+  right: 20px;
+  font-size: 11.5px;
+  color: var(--detail);
+  pointer-events: none;
+  padding: 6px;
+  background: var(--canvas);
+  border-radius: 6px;
+}
+.git-view:has(.tree-board[data-expanded="true"]) {
+  position: fixed;
+  inset: 0;
+  margin: 0;
+  z-index: 6;
+}
+.git-view:has(.tree-board[data-expanded="true"]) > :is(.git-toolbar, .tree-tools, .git-alert) {
+  display: none;
+}
+.tree-board[data-expanded="true"] {
+  border: 0;
+  border-radius: 0;
+}
+.tree-list {
+  min-height: 0;
+  overflow: auto;
+}
+.tree-list .worktree-row {
+  border-top: 1px solid var(--line);
+  gap: 16px;
+  padding: 17px 3px;
+  color: var(--detail);
+}
+.tree-list .worktree-row > svg {
+  color: var(--branch);
+}
+.tree-list .tree-name {
+  font-size: 14px;
+}
+.tree-list .grow > div {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+  gap: 3px 10px;
+}
+.tree-list .git-path {
+  margin: 3px 0;
+  font-size: 12px;
+}
+.tree-list .git-status {
+  max-width: 28%;
+}
+.tree-list .tree-size {
+  color: var(--ink);
+  min-width: 85px;
+  justify-content: flex-end;
+}
+.tree-detail {
+  display: grid;
+  gap: 16px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.tree-detail .git-status {
+  white-space: normal;
+}
+.tree-detail .git-status .truncate {
+  white-space: normal;
+}
+.tree-detail > div > svg {
+  color: var(--muted);
+}
+.tree-detail .icon {
+  margin-left: auto;
+}
+.tree-remove-path {
+  overflow-wrap: anywhere;
+  font-weight: 560;
+  margin-bottom: 10px;
+}
+@container (max-width: 990px) {
+  .tree-tools .segments button {
+    padding: 0 8px;
+  }
+  .tree-tools .segments button svg {
+    display: block;
+  }
+  .tree-tools .segments button span {
+    display: none;
+  }
+}
+@container (max-width: 840px) {
+  .tree-tools {
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .tree-metrics {
+    flex: 1 0 100%;
+  }
+  .tree-tools .git-query {
+    max-width: none;
+  }
+  .tree-tools .dropdown {
+    max-width: 32%;
+  }
+  .tree-list .worktree-row {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .tree-list .grow {
+    flex-basis: 84%;
+  }
+  .tree-list .tree-size {
+    min-width: 0;
+    margin-left: auto;
+  }
+  .tree-list .git-status {
+    max-width: 40%;
+  }
+}
+@container (max-width: 520px) {
+  .tree-controls {
+    left: 10px;
+    bottom: 10px;
+  }
+  .tree-hint,
+  .tree-metrics svg:not(.icon svg) {
+    display: none;
+  }
+  .tree-metrics {
+    flex-wrap: wrap;
+    gap: 2px 10px;
+    font-size: 11.5px;
+  }
+  .tree-tools .dropdown {
+    font-size: 12px;
+    padding: 0 6px;
+    gap: 4px;
+  }
+  .tree-tools .dropdown > svg:first-child {
+    display: none;
+  }
+  .tree-tools .git-query input {
+    font-size: 12px;
+    padding-right: 24px;
+  }
+}

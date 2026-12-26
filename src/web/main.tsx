@@ -24,7 +24,7 @@ import {
   Sparkles,
   UserRound,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type {
   Changes,
@@ -50,7 +50,16 @@ import { Tokens, UsagePeriod } from "./tokens";
 import { Avatar, api, desktopSession, errorText, Modal, Name, Notice, Popup, ProjectIcon } from "./ui";
 import { IssueViews } from "./views";
 import { inWorkView } from "./work";
-import { CommandMenu, GitActivity, Preferences, ProjectForm, Projects } from "./workspace";
+import {
+  CommandMenu,
+  Preferences,
+  ProjectForm,
+  Projects,
+  GitActivity as StandardGitActivity,
+} from "./workspace";
+
+const GitActivity =
+  import.meta.env.MODE === "git-preview" ? lazy(() => import("./git-activity")) : StandardGitActivity;
 
 const navigation = {
   home: { name: "Home", icon: House },
@@ -669,14 +678,23 @@ function App() {
                 open={(p) => go(space, p)}
               />
             ) : current === "git" ? (
-              <GitActivity
-                data={data}
-                git={git}
-                refresh={refreshGit}
-                busy={gitBusy}
-                open={openIssue}
-                edit={editProject}
-              />
+              <Suspense
+                fallback={
+                  <div className="empty" role="status">
+                    Loading Git activity…
+                  </div>
+                }
+              >
+                <GitActivity
+                  key={space}
+                  data={data}
+                  git={git}
+                  refresh={refreshGit}
+                  busy={gitBusy}
+                  open={openIssue}
+                  edit={editProject}
+                />
+              </Suspense>
             ) : (
               issueTools
             )}
