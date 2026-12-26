@@ -46,7 +46,12 @@ export async function api<T>(space: Workspace, path: string, input?: unknown): P
   return value;
 }
 export const errorText = (error: unknown) => (error instanceof Error ? error.message : "Try again");
-export const Notice = createContext<(message: string) => void>(() => {});
+export type NoticeUndo = {
+  action: "archive" | "restore";
+  issues: { key: string; version: number }[];
+};
+export type NoticeOptions = { undo?: NoticeUndo };
+export const Notice = createContext<(message: string, options?: NoticeOptions) => void>(() => {});
 export const Name = createContext("Me");
 export const prettyDate = (date: string) =>
   new Date(date.length === 10 ? `${date}T12:00:00` : date).toLocaleDateString("en-US", {
