@@ -24,7 +24,7 @@ import {
   Sparkles,
   UserRound,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type {
   Changes,
@@ -47,10 +47,31 @@ import { Onboarding } from "./onboarding";
 import { Home, type HubView, PlanEditor } from "./planning";
 import { Profile } from "./settings";
 import { Tokens, UsagePeriod } from "./tokens";
-import { Avatar, api, desktopSession, errorText, Modal, Name, Notice, Popup, ProjectIcon } from "./ui";
+import {
+  Avatar,
+  api,
+  desktopSession,
+  errorText,
+  Modal,
+  Name,
+  Notice,
+  type NoticeOptions,
+  type NoticeUndo,
+  Popup,
+  ProjectIcon,
+} from "./ui";
 import { IssueViews } from "./views";
 import { inWorkView } from "./work";
-import { CommandMenu, GitActivity, Preferences, ProjectForm, Projects } from "./workspace";
+import {
+  CommandMenu,
+  Preferences,
+  ProjectForm,
+  Projects,
+  GitActivity as StandardGitActivity,
+} from "./workspace";
+
+const GitActivity =
+  import.meta.env.MODE === "git-preview" ? lazy(() => import("./git-activity")) : StandardGitActivity;
 
 const navigation = {
   home: { name: "Home", icon: House },
@@ -94,17 +115,17 @@ function App() {
   const [overlay, setOverlay] = useState<Overlay>();
   const [collapsed, collapse] = useState(localStorage.getItem("collapsed") === "1");
   const [mobile, showMobile] = useState(false);
-  const [message, notify] = useState("");
+  const [toast, setToast] = useState<{ message: string; undo?: NoticeUndo }>();
   const [gitBusy, setGitBusy] = useState(false);
   const [inlineBusy, setInlineBusy] = useState(false);
   const [usageDays, setUsageDays] = useState(30);
   const lastRequest = useRef(0);
   const latestGit = useRef(0);
   const noticeTimer = useRef<number>(0);
-  const notice = useCallback((text: string) => {
-    notify(text);
+  const notice = useCallback((text: string, options?: NoticeOptions) => {
+    setToast({ message: text, undo: options?.undo });
     clearTimeout(noticeTimer.current);
-    noticeTimer.current = window.setTimeout(() => notify(""), 3800);
+    noticeTimer.current = window.setTimeout(() => setToast(undefined), options?.undo ? 10_000 : 3800);
   }, []);
   const refresh = useCallback(async () => {
     const n = ++lastRequest.current;
@@ -136,6 +157,28 @@ function App() {
       }
     },
     [notice, space],
+  );
+  const undoBatch = useCallback(
+    async (undo: NoticeUndo) => {
+      setToast(undefined);
+      clearTimeout(noticeTimer.current);
+      try {
+        await api(space, "issue-batch", undo);
+        notice(
+          undo.action === "archive"
+            ? undo.issues.length === 1
+              ? "Issue archived"
+              : `${undo.issues.length} issues archived`
+            : undo.issues.length === 1
+              ? "Issue restored"
+              : `${undo.issues.length} issues restored`,
+        );
+      } catch (error) {
+        notice(errorText(error));
+      }
+      await refresh();
+    },
+    [notice, refresh, space],
   );
   useEffect(() => {
     function change() {
@@ -672,14 +715,23 @@ function App() {
                 open={(p) => go(space, p)}
               />
             ) : current === "git" ? (
-              <GitActivity
-                data={data}
-                git={git}
-                refresh={() => void refreshGit(true)}
-                busy={gitBusy}
-                open={openIssue}
-                edit={editProject}
-              />
+              <Suspense
+                fallback={
+                  <div className="empty" role="status">
+                    Loading Git activity…
+                  </div>
+                }
+              >
+                <GitActivity
+                  key={space}
+                  data={data}
+                  git={git}
+                  refresh={() => void refreshGit(true)}
+                  busy={gitBusy}
+                  open={openIssue}
+                  edit={editProject}
+                />
+              </Suspense>
             ) : (
               issueTools
             )}
@@ -791,9 +843,20 @@ function App() {
           {(overlay?.kind === "settings" || overlay?.kind === "mcp") && (
             <Preferences data={data} mcp={overlay.kind === "mcp"} refresh={refresh} close={close} />
           )}
-          {message && (
+          {toast && (
             <div role="status" className="toast">
-              {message}
+              {toast.message}
+              {toast.undo ? (
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => {
+                    if (toast.undo) void undoBatch(toast.undo);
+                  }}
+                >
+                  Undo
+                </button>
+              ) : null}
             </div>
           )}
         </div>

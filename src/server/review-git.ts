@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Approval, Issue, ReviewPlan, Session } from "../shared/model";
+import { truncate, truncateMarkdown } from "../shared/text";
 import { repoRoot } from "./git";
 import { checkSecrets } from "./secrets";
 import { githubOrigin } from "./sync";
@@ -153,23 +154,33 @@ export async function inspectChanges(root: string, issue: Issue, current: Sessio
   return { root, worktree, dirty, originRepo: repo, repo, branch, head, tree, base, files, stats };
 }
 export type Snapshot = Awaited<ReturnType<typeof inspectChanges>>;
+function fileList(files: string[], max: number) {
+  const lines = files.map((f) => `- \`${f.replaceAll("`", "")}\``);
+  const all = lines.join("\n");
+  if (all.length <= max) return all;
+  let count = 0;
+  // Leave room for the note.
+  for (let size = 40; count < lines.length; count++) {
+    size += lines[count].length + 1;
+    if (size > max) break;
+  }
+  const rest = files.length - count;
+  return [...lines.slice(0, count), `- and ${rest} more ${rest === 1 ? "file" : "files"}`].join("\n");
+}
 export function planFor(snapshot: Snapshot, issue: Issue, report: string): ReviewPlan {
   const { repo, branch, head, tree, base, files, stats } = snapshot;
-  const title = `${issue.key} · ${issue.title}`.replace(/[\r\n]+/g, " ").slice(0, 250);
+  const title = truncate(`${issue.key} · ${issue.title}`.replace(/[\r\n]+/g, " "), 250);
   const body = [
     "## Issue",
     issue.source
       ? `[${issue.key} · GitHub #${issue.source.split("/").at(-1)}](https://github.com/${repo}/issues/${issue.source.split("/").at(-1)})`
       : issue.key,
-    issue.description.trim().slice(0, 26000) || issue.title,
+    truncateMarkdown(issue.description.trim(), 26000) || issue.title,
     report && "## Implementation and validation (T3 Code)",
     report,
     "## Changes",
     stats,
-    files
-      .map((f) => `- \`${f.replaceAll("`", "")}\``)
-      .join("\n")
-      .slice(0, 10000),
+    fileList(files, 10000),
     "## Review",
     [
       `- Human reviewer: ${issue.reviewer}`,
