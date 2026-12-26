@@ -37,6 +37,7 @@ import {
   usageQuery,
   type Workspace,
 } from "../shared/model";
+import { truncate } from "../shared/text";
 import { allocate, type Database, transaction } from "./storage";
 import { readUsage, type UsageLink } from "./usage";
 
@@ -380,7 +381,7 @@ export class Tracker {
       total: results.length,
       plans: results.slice(f.offset, f.offset + f.limit).map(({ description, criteria, ...p }) => ({
         ...p,
-        summary: (description || criteria).slice(0, 200),
+        summary: truncate(description || criteria, 200),
       })),
     };
   }
@@ -521,7 +522,7 @@ export class Tracker {
       total: results.length,
       issues: results
         .slice(filter.offset, filter.offset + filter.limit)
-        .map(({ description, ...i }) => ({ ...i, summary: description.slice(0, 200) })),
+        .map(({ description, ...i }) => ({ ...i, summary: truncate(description, 200) })),
     };
   }
   get(key: string) {
