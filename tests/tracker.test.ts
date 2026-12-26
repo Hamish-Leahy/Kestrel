@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { discover, scanCode } from "../src/server/discovery";
-import { extractKeys, repoLogos, repositories } from "../src/server/git";
+import { extractKeys, linkedDiff, repoLogos, repositories } from "../src/server/git";
 import { openDatabase } from "../src/server/storage";
 import { githubOrigin, ingest } from "../src/server/sync";
 import {
@@ -247,4 +247,31 @@ test("bulk deletion is transactional and manually removed repos remain excluded"
   tracker.batchProjects(["KES", "WEB"], "delete");
   assert.equal(tracker.get(second.key).parent, null);
   assert.equal(discover(await scanCode(dir), tracker).repositories.length, 0);
+});
+
+test("issue diffs only read linked revisions and preserve paths, binary markers and whitespace", async (t) => {
+  const { create, fixture, tracker } = setup(t);
+  const { key } = create("Review feature");
+  const { git, root } = fixture();
+  const base = git("rev-parse", "HEAD").toString().trim();
+  tracker.link(key, base, false);
+  const first = await linkedDiff(tracker, { type: "commit", key, id: base });
+  assert.equal(first.files[0].path, "logo.svg");
+  const title = `feature/${key}`;
+  git("checkout", "-qb", title);
+  writeFileSync(join(root, "new file.ts"), "const n = 1;   \n");
+  writeFileSync(join(root, "binary"), "\0\0");
+  git("add", ".");
+  git("commit", "-qm", `${key} feature`);
+  const id = git("rev-parse", "HEAD").toString().trim();
+  const diff = await linkedDiff(tracker, { type: "branch", title, id, key });
+  assert.equal(diff.base, base);
+  assert.match(diff.files[0].patch, /Binary files/);
+  assert.equal(diff.files[1].path, "new file.ts");
+  assert.match(diff.files[1].patch, /\+const n = 1; {3}\n$/);
+  assert.deepEqual(await linkedDiff(tracker, { type: "commit", id, key }), diff);
+  await assert.rejects(
+    linkedDiff(tracker, { type: "commit", id, key: create("Other").key }),
+    /link changed/,
+  );
 });

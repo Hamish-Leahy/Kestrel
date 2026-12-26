@@ -2,11 +2,14 @@ import { execFile } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
-import type { GitRef, Project, Repository } from "../shared/model";
+import type { ChangeSet, DiffRequest, GitRef, Project, Repository } from "../shared/model";
 import { Problem, type Tracker } from "./tracker";
 
 const exec = promisify(execFile);
 export async function git(path: string, ...args: string[]) {
+  return (await gitOutput(path, ...args)).trimEnd();
+}
+async function gitOutput(path: string, ...args: string[]) {
   const { stdout } = await exec(
     "git",
     [
@@ -34,7 +37,7 @@ export async function git(path: string, ...args: string[]) {
       },
     },
   );
-  return stdout.trimEnd();
+  return stdout;
 }
 export async function repoRoot(path: string) {
   if (!isAbsolute(path)) throw new Problem("Enter an absolute folder path on this Mac");
@@ -148,4 +151,82 @@ export async function repoLogos(path: string) {
     } catch {}
   }
   return out;
+}
+
+export async function linkedDiff(tracker: Tracker, request: Exclude<DiffRequest, { type: "review" }>) {
+  const { key, id, type } = request;
+  const issue = tracker.get(key);
+  const [repo] = await repositories(tracker, issue.project);
+  if (
+    !repo?.refs.some(
+      (ref) =>
+        ref.type === type &&
+        ref.id === id &&
+        ref.keys.includes(key) &&
+        (request.type === "commit" || ref.title === request.title),
+    )
+  )
+    throw new Problem("This link changed. Refresh Git and reopen the diff.");
+  const root = await repoRoot(tracker.project(issue.project).path ?? "");
+  let base = "";
+  if (type === "commit") {
+    const parents = await git(root, "rev-list", "--parents", "-1", id);
+    base = parents.split(" ")[1] ?? "";
+  } else {
+    for (const ref of [
+      "refs/remotes/origin/main",
+      "refs/heads/main",
+      "refs/remotes/origin/HEAD",
+      "refs/heads/master",
+    ]) {
+      base = await git(root, "merge-base", ref, id).catch(() => "");
+      if (base) break;
+    }
+    if (!base)
+      throw new Problem("No common base with main or the default branch. Open a linked commit instead.");
+  }
+  return readDiff(root, base, id);
+}
+
+export async function readDiff(root: string, base: string, target: string): Promise<ChangeSet> {
+  // Pair raw NUL-delimited paths with patches so spaces and quoted names stay intact.
+  const output = await gitOutput(
+    root,
+    "diff-tree",
+    "--root",
+    "--no-commit-id",
+    "-r",
+    "--raw",
+    "-z",
+    "-p",
+    "--no-renames",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--submodule=short",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    ...(base ? [base] : []),
+    target,
+    "--",
+  ).catch(() => {
+    throw new Problem("Cannot load this diff. Check the repository and the 4 MiB diff limit.");
+  });
+  if (!output) return { base, target, files: [] };
+  const boundary = output.indexOf("\0\0");
+  const paths = output
+    .slice(0, boundary)
+    .split("\0")
+    .filter((_, index) => index % 2 === 1);
+  const patches = output
+    .slice(boundary + 2)
+    .split(/^diff --git /m)
+    .slice(1);
+  if (boundary < 0 || patches.length !== paths.length)
+    throw new Problem("Git returned an unsupported patch format.");
+  return {
+    base,
+    target,
+    files: paths.map((path, i) => ({ path, patch: patches[i].slice(patches[i].indexOf("\n") + 1) })),
+  };
 }

@@ -2657,3 +2657,107 @@ nav > *,
   text-decoration: none;
   gap: 3px;
 }
+
+dialog.diff-view {
+  width: min(1080px, 96vw);
+}
+.diff-view .modal-inner {
+  height: 88dvh;
+}
+.drawer .diff-view .modal-body {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+}
+.diff-nav {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+}
+.diff-nav .dropdown {
+  flex: 1;
+  min-width: min(220px, 100%);
+  color: var(--ink);
+}
+.diff-scroll {
+  overflow: auto;
+  flex: 1;
+  overscroll-behavior: contain;
+}
+.diff-row {
+  display: grid;
+  grid-template-columns: 5ch 5ch 28px 1fr;
+  font:
+    12px / 23px ui-monospace,
+    monospace;
+  color: var(--ink);
+}
+.diff-row > span {
+  text-align: right;
+  color: var(--muted);
+  user-select: none;
+}
+.diff-row code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+  padding-right: 10px;
+  font: inherit;
+}
+.diff-row button {
+  color: var(--muted);
+  border-radius: 5px;
+  margin: 1px 3px;
+}
+.diff-row button:enabled:hover,
+.diff-row button:focus-visible {
+  background: var(--accent);
+  color: white;
+}
+.diff-row[data-sign="+"] {
+  background: color-mix(in srgb, #22ba65 14%, transparent);
+}
+.diff-row[data-sign="-"] {
+  background: color-mix(in srgb, #ec4646 13%, transparent);
+}
+.diff-row[data-sign=""] {
+  background: var(--soft);
+  color: var(--muted);
+  padding: 4px 0;
+}
+.diff-note {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin: 10px 5%;
+  padding: 12px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.diff-note p {
+  white-space: pre-wrap;
+  margin-top: 6px;
+}
+.diff-note time {
+  color: var(--muted);
+}
+.diff-note textarea {
+  width: 100%;
+}
+.diff-row :is(.hljs-keyword, .hljs-literal, .hljs-tag) {
+  color: light-dark(#95275c, #ff96c8);
+}
+.diff-row :is(.hljs-string, .hljs-regexp, .hljs-attr) {
+  color: light-dark(#086349, #86e4be);
+}
+.diff-row :is(.hljs-title, .hljs-built_in, .hljs-type, .hljs-number, .hljs-name) {
+  color: light-dark(#344eb2, #a9baff);
+}
+.diff-row .hljs-comment {
+  color: var(--muted);
+  font-style: italic;
+}
