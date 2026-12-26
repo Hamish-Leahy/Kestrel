@@ -6,10 +6,56 @@ import type { ChangeSet, DiffRequest, GitRef, Project, Repository } from "../sha
 import { Problem, type Tracker } from "./tracker";
 
 const exec = promisify(execFile);
-export async function git(path: string, ...args: string[]) {
-  return (await gitOutput(path, ...args)).trimEnd();
+const GIT_TIMEOUT_MS = 7000;
+const GIT_LOG_TIMEOUT_MS = 30_000;
+const GIT_TREE_TIMEOUT_MS = 30_000;
+const GIT_MAX_BUFFER = 4 * 1024 * 1024;
+const GIT_TREE_MAX_BUFFER = 16 * 1024 * 1024;
+const PROJECT_READ_LIMIT = 3;
+
+type GitLimits = { timeout: number; maxBuffer: number };
+type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown };
+
+function gitLimits(args: string[]): GitLimits {
+  if (args[0] === "log") return { timeout: GIT_LOG_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER };
+  if (args[0] === "ls-tree") return { timeout: GIT_TREE_TIMEOUT_MS, maxBuffer: GIT_TREE_MAX_BUFFER };
+  return { timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER };
 }
-async function gitOutput(path: string, ...args: string[]) {
+function settle<T>(promise: Promise<T>): Promise<Settled<T>> {
+  return promise.then(
+    (value) => ({ ok: true, value }),
+    (error: unknown) => ({ ok: false, error }),
+  );
+}
+function gitFault(error: unknown) {
+  if (!error || typeof error !== "object") return "";
+  const fault = error as { code?: string; killed?: boolean };
+  if (fault.killed || fault.code === "ETIMEDOUT") return "Git timed out";
+  if (fault.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return "Git output exceeded the size limit";
+  return "";
+}
+function readFailure(part: string, error: unknown) {
+  const fault = gitFault(error);
+  return fault ? `Could not read ${part}: ${fault}.` : `Could not read ${part}.`;
+}
+async function mapPool<T, R>(items: T[], limit: number, work: (item: T) => Promise<R>) {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (next < items.length) {
+        const index = next++;
+        out[index] = await work(items[index]);
+      }
+    }),
+  );
+  return out;
+}
+
+export async function git(path: string, ...args: string[]) {
+  return (await gitOutput(path, args)).trimEnd();
+}
+async function gitOutput(path: string, args: string[], limits = gitLimits(args)) {
   const { stdout } = await exec(
     "git",
     [
@@ -24,8 +70,8 @@ async function gitOutput(path: string, ...args: string[]) {
       ...args,
     ],
     {
-      timeout: 7000,
-      maxBuffer: 4 * 1024 * 1024,
+      timeout: limits.timeout,
+      maxBuffer: limits.maxBuffer,
       env: {
         PATH: process.env.PATH,
         HOME: process.env.HOME,
@@ -57,20 +103,36 @@ async function readRepo(project: Project, tracker: Tracker): Promise<Repository>
   try {
     const path = await repoRoot(project.path ?? "");
     const [current, branches, log, changes] = await Promise.all([
-      git(path, "branch", "--show-current"),
-      git(
-        path,
-        "for-each-ref",
-        "--sort=-committerdate",
-        "--count=100",
-        "--format=%(refname:short)%00%(objectname)%00%(committerdate:iso-strict)",
-        "refs/heads",
+      settle(git(path, "branch", "--show-current")),
+      settle(
+        git(
+          path,
+          "for-each-ref",
+          "--sort=-committerdate",
+          "--count=100",
+          "--format=%(refname:short)%00%(objectname)%00%(committerdate:iso-strict)",
+          "refs/heads",
+        ),
       ),
-      git(path, "log", "--all", `-${tracker.options().gitLimit}`, "--format=%H%x00%aI%x00%an%x00%s"),
-      git(path, "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=all", "-z"),
+      settle(
+        git(path, "log", "--all", `-${tracker.options().gitLimit}`, "--format=%H%x00%aI%x00%an%x00%s"),
+      ),
+      settle(
+        git(
+          path,
+          "status",
+          "--porcelain=v1",
+          "--untracked-files=normal",
+          "--ignore-submodules=all",
+          "-z",
+        ),
+      ),
     ]);
-    result.branch = current || "Detached HEAD";
-    result.dirty = changes.split("\0").filter((v) => v && v[2] === " ").length;
+    const failures: string[] = [];
+    if (current.ok) result.branch = current.value || "Detached HEAD";
+    else failures.push(readFailure("the current branch", current.error));
+    if (changes.ok) result.dirty = changes.value.split("\0").filter((v) => v && v[2] === " ").length;
+    else failures.push(readFailure("working tree status", changes.error));
     const rows = tracker.db.prepare("SELECT key,source FROM issues WHERE project=?").all(project.key);
     const valid = new Set(rows.map((i) => String(i.key)));
     const aliases = new Map(
@@ -84,26 +146,35 @@ async function readRepo(project: Project, tracker: Tracker): Promise<Repository>
     ];
     const links = tracker.links(project.key);
     const refs: GitRef[] = [];
-    for (const line of branches.split("\n").filter(Boolean)) {
-      const [title, id, date] = line.split("\0");
-      refs.push({
-        project: project.key,
-        type: "branch",
-        title,
-        id,
-        date,
-        author: "",
-        keys: matched(title),
-      });
-    }
-    for (const line of log.split("\n").filter(Boolean)) {
-      const [id, date, author, title = ""] = line.split("\0");
-      const keys = [
-        ...new Set([...matched(title), ...links.filter((l) => l.sha === id).map((l) => l.key)]),
-      ];
-      refs.push({ project: project.key, type: "commit", id, title, author, date, keys });
-    }
+    if (branches.ok) {
+      for (const line of branches.value.split("\n").filter(Boolean)) {
+        const [title, id, date] = line.split("\0");
+        refs.push({
+          project: project.key,
+          type: "branch",
+          title,
+          id,
+          date,
+          author: "",
+          keys: matched(title),
+        });
+      }
+    } else failures.push(readFailure("branches", branches.error));
+    if (log.ok) {
+      for (const line of log.value.split("\n").filter(Boolean)) {
+        const [id, date, author, title = ""] = line.split("\0");
+        const keys = [
+          ...new Set([...matched(title), ...links.filter((l) => l.sha === id).map((l) => l.key)]),
+        ];
+        refs.push({ project: project.key, type: "commit", id, title, author, date, keys });
+      }
+    } else failures.push(readFailure("recent commits", log.error));
     result.refs = refs;
+    if (failures.length === 4)
+      result.error =
+        "Could not read this repository. Check Git, folder permissions and repository size.";
+    else if (failures.length)
+      result.error = `${failures.join(" ")} Showing the Git data that could be read.`;
   } catch (error) {
     result.error =
       error instanceof Problem
@@ -113,10 +184,8 @@ async function readRepo(project: Project, tracker: Tracker): Promise<Repository>
   return result;
 }
 export async function repositories(tracker: Tracker, key?: string) {
-  const projects = key ? [tracker.project(key)] : tracker.projects();
-  const results: Repository[] = [];
-  for (const p of projects) if (p.path) results.push(await readRepo(p, tracker));
-  return results;
+  const projects = (key ? [tracker.project(key)] : tracker.projects()).filter((project) => project.path);
+  return mapPool(projects, PROJECT_READ_LIMIT, (project) => readRepo(project, tracker));
 }
 
 export async function repoLogos(path: string) {
@@ -190,8 +259,7 @@ export async function linkedDiff(tracker: Tracker, request: Exclude<DiffRequest,
 
 export async function readDiff(root: string, base: string, target: string): Promise<ChangeSet> {
   // Pair raw NUL-delimited paths with patches so spaces and quoted names stay intact.
-  const output = await gitOutput(
-    root,
+  const output = await gitOutput(root, [
     "diff-tree",
     "--root",
     "--no-commit-id",
@@ -209,7 +277,7 @@ export async function readDiff(root: string, base: string, target: string): Prom
     ...(base ? [base] : []),
     target,
     "--",
-  ).catch(() => {
+  ]).catch(() => {
     throw new Problem("Cannot load this diff. Check the repository and the 4 MiB diff limit.");
   });
   if (!output) return { base, target, files: [] };

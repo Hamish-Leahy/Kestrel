@@ -390,11 +390,11 @@ export function GitActivity({
                   <div className="repo-title">
                     <ProjectIcon logo={p.logo} icon={p.icon} />
                     <strong>{p.name}</strong>
-                    {!r.error && (
+                    {r.branch && (
                       <>
                         <GitBranch size={15} />
                         {r.branch}
-                        <span>{r.dirty ? `${r.dirty} changed` : "Clean"}</span>
+                        {!r.error && <span>{r.dirty ? `${r.dirty} changed` : "Clean"}</span>}
                       </>
                     )}
                     <button className="icon push" aria-label="Edit repository" onClick={() => edit(p)}>
@@ -402,33 +402,30 @@ export function GitActivity({
                     </button>
                   </div>
                   <div className="helper">{p.path}</div>
-                  {r.error ? (
-                    <p role="alert">{r.error}</p>
-                  ) : (
-                    refs.map((ref) => (
-                      <div key={ref.type + ref.id + ref.title} className="ref-row">
-                        {ref.type === "branch" ? (
-                          <GitBranch size={17} />
-                        ) : (
-                          <GitCommitHorizontal size={17} />
-                        )}
-                        <div className="grow">
-                          <div className="ref-title">{ref.title}</div>
-                          <small>
-                            {ref.author && `${ref.author} · `}
-                            {timestamp(ref.date)}
-                          </small>
-                        </div>
-                        {ref.keys.map((id) => (
-                          <button key={id} className="ref-issue" onClick={() => open(id)}>
-                            {id}
-                          </button>
-                        ))}
-                        <code>{ref.id.slice(0, 7)}</code>
-                        <CopyButton label="Copy SHA" text={ref.id} />
+                  {r.error && <p role="alert">{r.error}</p>}
+                  {refs.map((ref) => (
+                    <div key={ref.type + ref.id + ref.title} className="ref-row">
+                      {ref.type === "branch" ? (
+                        <GitBranch size={17} />
+                      ) : (
+                        <GitCommitHorizontal size={17} />
+                      )}
+                      <div className="grow">
+                        <div className="ref-title">{ref.title}</div>
+                        <small>
+                          {ref.author && `${ref.author} · `}
+                          {timestamp(ref.date)}
+                        </small>
                       </div>
-                    ))
-                  )}
+                      {ref.keys.map((id) => (
+                        <button key={id} className="ref-issue" onClick={() => open(id)}>
+                          {id}
+                        </button>
+                      ))}
+                      <code>{ref.id.slice(0, 7)}</code>
+                      <CopyButton label="Copy SHA" text={ref.id} />
+                    </div>
+                  ))}
                   {!refs.length && !r.error && <Empty title="No matching branches or commits" />}
                 </section>
               );
