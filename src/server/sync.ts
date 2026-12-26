@@ -17,6 +17,7 @@ const ghIssue = z.object({
   state: z.enum(["OPEN", "CLOSED"]),
   createdAt: z.string(),
   updatedAt: z.string(),
+  closedAt: z.string().nullable(),
   labels: z.object({ nodes: z.array(z.object({ name: z.string() })) }),
 });
 export type RemoteIssue = z.infer<typeof ghIssue>;
@@ -27,13 +28,19 @@ export function githubOrigin(url: string) {
   if (!slug || slug.split("/").some((part) => part.startsWith("."))) return null;
   return slug.toLowerCase();
 }
+const issueFields = "number title body state createdAt updatedAt closedAt labels(first:8){nodes{name}}";
+const ghOptions = () => ({
+  timeout: 60000,
+  maxBuffer: 32 * 1024 * 1024,
+  env: { ...process.env, GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1" },
+});
 async function fetchIssues(slug: string, closed: boolean): Promise<RemoteIssue[]> {
   const [owner, name] = slug.split("/");
   const query = `query($owner:String!, $name:String!, $endCursor:String){
  repository(owner:$owner,name:$name){
  issues(first:100, after:$endCursor, states:${closed ? "[OPEN,CLOSED]" : "[OPEN]"}, orderBy:{field:CREATED_AT,direction:ASC}){
  pageInfo{hasNextPage endCursor}
- nodes{number title body state createdAt updatedAt labels(first:8){nodes{name}}}
+ nodes{${issueFields}}
  }}}`;
   const { stdout } = await exec(
     "gh",
@@ -51,11 +58,7 @@ async function fetchIssues(slug: string, closed: boolean): Promise<RemoteIssue[]
       "-f",
       `query=${query}`,
     ],
-    {
-      timeout: 60000,
-      maxBuffer: 32 * 1024 * 1024,
-      env: { ...process.env, GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1" },
-    },
+    ghOptions(),
   );
   return z
     .array(
@@ -65,6 +68,78 @@ async function fetchIssues(slug: string, closed: boolean): Promise<RemoteIssue[]
     )
     .parse(JSON.parse(stdout))
     .flatMap((p) => p.data.repository.issues.nodes);
+}
+/** Imported issues that have not started locally and were absent from the open issues. */
+function missingImports(tracker: Tracker, p: Project, slug: string, open: RemoteIssue[]) {
+  const prefix = `https://github.com/${slug}/issues/`;
+  const found = new Set(open.map((i) => i.number));
+  return tracker.db
+    .prepare(
+      "SELECT source FROM issues WHERE project=? AND source IS NOT NULL AND status IN ('Backlog','Todo')",
+    )
+    .all(p.key)
+    .map((row) => String(row.source))
+    .filter((source) => source.startsWith(prefix))
+    .map((source) => Number(source.slice(prefix.length)))
+    .filter((number) => Number.isSafeInteger(number) && number > 0 && !found.has(number));
+}
+async function fetchClosed(slug: string, numbers: number[]): Promise<RemoteIssue[]> {
+  const [owner, name] = slug.split("/");
+  const issues: RemoteIssue[] = [];
+  for (let start = 0; start < numbers.length; start += 50) {
+    const batch = numbers.slice(start, start + 50);
+    const query = `query($owner:String!, $name:String!){
+ repository(owner:$owner,name:$name){
+ ${batch.map((n) => `i${n}:issue(number:${n}){${issueFields}}`).join("\n ")}
+ }}`;
+    const args = ["api", "graphql", "--hostname", "github.com"];
+    args.push("-f", `owner=${owner}`, "-f", `name=${name}`, "-f", `query=${query}`);
+    // gh exits with an error when any issue was deleted or transferred, but still prints the rest.
+    const stdout = await exec("gh", args, ghOptions()).then(
+      (result) => result.stdout,
+      (error) => {
+        if (typeof error.code === "number" && error.stdout) return String(error.stdout);
+        throw error;
+      },
+    );
+    const { repository } = z
+      .object({ data: z.object({ repository: z.record(z.string(), ghIssue.nullable()) }) })
+      .parse(JSON.parse(stdout)).data;
+    for (const number of batch) {
+      const issue = repository[`i${number}`];
+      if (issue?.number === number && issue.state === "CLOSED") issues.push(issue);
+    }
+  }
+  return issues;
+}
+/** Close an edited import that has not started, keeping its other local changes. */
+function closeEdited(tracker: Tracker, key: string, raw: RemoteIssue) {
+  const { db } = tracker;
+  const issue = tracker.get(key);
+  if (!["Backlog", "Todo"].includes(issue.status) || issue.sessionStatus || issue.prStatus) return false;
+  // Respect an issue that was reopened locally after GitHub closed it.
+  const closedAt = new Date(raw.closedAt ?? raw.updatedAt).toISOString();
+  if (
+    db
+      .prepare(
+        "SELECT 1 FROM events WHERE key=? AND kind='changed' AND time>? AND (body LIKE 'Changed status from Done to %' OR body LIKE '%' || char(10) || 'Changed status from Done to %')",
+      )
+      .get(key, closedAt)
+  )
+    return false;
+  const now = new Date().toISOString();
+  db.prepare("UPDATE issues SET status='Done',agent=NULL,updated=?,version=version+1 WHERE key=?").run(
+    now,
+    key,
+  );
+  db.prepare("DELETE FROM ai_jobs WHERE key=?").run(key);
+  db.prepare("UPDATE alerts SET seen=1 WHERE key=?").run(key);
+  db.prepare("INSERT INTO events(key,actor,kind,body,time) VALUES(?,'GitHub','changed',?,?)").run(
+    key,
+    `Changed status from ${issue.status} to Done because the GitHub issue was closed`,
+    now,
+  );
+  return true;
 }
 export function ingest(tracker: Tracker, p: Project, slug: string, issues: RemoteIssue[]) {
   const db = tracker.db;
@@ -119,6 +194,12 @@ export function ingest(tracker: Tracker, p: Project, slug: string, issues: Remot
         db.prepare(
           "INSERT INTO events(key,actor,kind,body,time) VALUES(?,'GitHub','changed','Synced issue details from GitHub',?)",
         ).run(old.key, new Date().toISOString());
+        updated++;
+      } else if (
+        old.version !== old.sourceVersion &&
+        raw.state === "CLOSED" &&
+        closeEdited(tracker, String(old.key), raw)
+      ) {
         updated++;
       }
     }
@@ -190,6 +271,8 @@ export class Synchronizer {
               const slug = githubOrigin(url);
               if (!slug || seen.has(slug)) continue;
               const issues = await fetchIssues(slug, options.includeClosed);
+              if (!options.includeClosed)
+                issues.push(...(await fetchClosed(slug, missingImports(scope, p, slug, issues))));
               if (!tracker.options().github) break;
               const counts = ingest(scope, p, slug, issues);
               report.imported += counts.imported;
