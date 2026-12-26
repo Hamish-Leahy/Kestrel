@@ -2657,6 +2657,26 @@ nav > *,
   text-decoration: none;
   gap: 3px;
 }
+.worktree-row .grow {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.worktree-row strong {
+  color: var(--ink);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 620px) {
+  .worktree-row {
+    flex-wrap: wrap;
+  }
+  .worktree-row .grow {
+    flex-basis: 80%;
+  }
+  .worktree-row strong {
+    margin-left: auto;
+  }
+}
 
 dialog.diff-view {
   width: min(1080px, 96vw);

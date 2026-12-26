@@ -29,6 +29,7 @@ import {
   StatusIcon,
   timestamp,
 } from "./ui";
+import { Worktrees } from "./worktrees";
 
 type WorkspaceProps = {
   data: State;
@@ -323,102 +324,122 @@ export function GitActivity({
   const [query, setQuery] = useState("");
   const [key, setKey] = useState("");
   const project = data.projects.find((p) => p.key === key);
+  const [tab, setTab] = useState("Activity");
   const visible = git.filter((r) => !key || r.project === key);
   return (
     <>
-      <div className="toolbar wrap">
-        <Dropdown aria-label="Repository" value={key} onChange={(e) => setKey(e.target.value)}>
-          <option value="">All projects</option>
-          {data.projects.map((p) => (
-            <option key={p.key} value={p.key}>
-              {p.name}
-            </option>
-          ))}
-        </Dropdown>
-        <Dropdown aria-label="Ref type" value={filter} onChange={(e) => setFilter(e.target.value)}>
-          {["All", "Branches", "Commits", "Linked"].map((v) => (
-            <option key={v}>{v}</option>
-          ))}
-        </Dropdown>
-        <input
-          className="git-search"
-          placeholder="Search Git…"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
-        <button className="control push" onClick={refresh} disabled={busy}>
-          <RefreshCw />
-          Refresh
-        </button>
-      </div>
-      <div className="page-body git-body">
-        {visible.map((r) => {
-          const p = data.projects.find((proj) => proj.key === r.project);
-          if (!p) return null;
-          const refs = r.refs.filter(
-            (ref) =>
-              (filter === "All" ||
-                (filter === "Branches" && ref.type === "branch") ||
-                (filter === "Commits" && ref.type === "commit") ||
-                (filter === "Linked" && ref.keys.length)) &&
-              [ref.id, ref.title, ref.author, ...ref.keys]
-                .join(" ")
-                .toLowerCase()
-                .includes(query.toLowerCase()),
-          );
-          return (
-            <section className="repository" key={r.project}>
-              <div className="repo-title">
-                <ProjectIcon logo={p.logo} icon={p.icon} />
-                <strong>{p.name}</strong>
-                {!r.error && (
-                  <>
-                    <GitBranch size={15} />
-                    {r.branch}
-                    <span>{r.dirty ? `${r.dirty} changed` : "Clean"}</span>
-                  </>
-                )}
-                <button className="icon push" aria-label="Edit repository" onClick={() => edit(p)}>
-                  <PenLine />
-                </button>
-              </div>
-              <div className="helper">{p.path}</div>
-              {r.error ? (
-                <p role="alert">{r.error}</p>
-              ) : (
-                refs.map((ref) => (
-                  <div key={ref.type + ref.id + ref.title} className="ref-row">
-                    {ref.type === "branch" ? <GitBranch size={17} /> : <GitCommitHorizontal size={17} />}
-                    <div className="grow">
-                      <div className="ref-title">{ref.title}</div>
-                      <small>
-                        {ref.author && `${ref.author} · `}
-                        {timestamp(ref.date)}
-                      </small>
-                    </div>
-                    {ref.keys.map((id) => (
-                      <button key={id} className="ref-issue" onClick={() => open(id)}>
-                        {id}
-                      </button>
-                    ))}
-                    <code>{ref.id.slice(0, 7)}</code>
-                    <CopyButton label="Copy SHA" text={ref.id} />
-                  </div>
-                ))
-              )}
-              {!refs.length && !r.error && <Empty title="No matching branches or commits" />}
-            </section>
-          );
-        })}
-        {!visible.length && !busy && (
-          <Empty title="No repository connected">
-            <button className="control" onClick={() => edit(project ?? data.projects[0])}>
-              <FolderGit2 />
-              Connect repository
+      <div className="toolbar">
+        <div className="segments">
+          {["Activity", "Worktrees"].map((name) => (
+            <button key={name} aria-pressed={tab === name} onClick={() => setTab(name)}>
+              {name}
             </button>
-          </Empty>
-        )}
+          ))}
+        </div>
       </div>
+      {tab === "Worktrees" ? (
+        <Worktrees data={data} selected={key} select={setKey} edit={edit} />
+      ) : (
+        <>
+          <div className="toolbar wrap">
+            <Dropdown aria-label="Repository" value={key} onChange={(e) => setKey(e.target.value)}>
+              <option value="">All projects</option>
+              {data.projects.map((p) => (
+                <option key={p.key} value={p.key}>
+                  {p.name}
+                </option>
+              ))}
+            </Dropdown>
+            <Dropdown aria-label="Ref type" value={filter} onChange={(e) => setFilter(e.target.value)}>
+              {["All", "Branches", "Commits", "Linked"].map((v) => (
+                <option key={v}>{v}</option>
+              ))}
+            </Dropdown>
+            <input
+              className="git-search"
+              placeholder="Search Git…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            <button className="control push" onClick={refresh} disabled={busy}>
+              <RefreshCw />
+              Refresh
+            </button>
+          </div>
+          <div className="page-body git-body">
+            {visible.map((r) => {
+              const p = data.projects.find((proj) => proj.key === r.project);
+              if (!p) return null;
+              const refs = r.refs.filter(
+                (ref) =>
+                  (filter === "All" ||
+                    (filter === "Branches" && ref.type === "branch") ||
+                    (filter === "Commits" && ref.type === "commit") ||
+                    (filter === "Linked" && ref.keys.length)) &&
+                  [ref.id, ref.title, ref.author, ...ref.keys]
+                    .join(" ")
+                    .toLowerCase()
+                    .includes(query.toLowerCase()),
+              );
+              return (
+                <section className="repository" key={r.project}>
+                  <div className="repo-title">
+                    <ProjectIcon logo={p.logo} icon={p.icon} />
+                    <strong>{p.name}</strong>
+                    {!r.error && (
+                      <>
+                        <GitBranch size={15} />
+                        {r.branch}
+                        <span>{r.dirty ? `${r.dirty} changed` : "Clean"}</span>
+                      </>
+                    )}
+                    <button className="icon push" aria-label="Edit repository" onClick={() => edit(p)}>
+                      <PenLine />
+                    </button>
+                  </div>
+                  <div className="helper">{p.path}</div>
+                  {r.error ? (
+                    <p role="alert">{r.error}</p>
+                  ) : (
+                    refs.map((ref) => (
+                      <div key={ref.type + ref.id + ref.title} className="ref-row">
+                        {ref.type === "branch" ? (
+                          <GitBranch size={17} />
+                        ) : (
+                          <GitCommitHorizontal size={17} />
+                        )}
+                        <div className="grow">
+                          <div className="ref-title">{ref.title}</div>
+                          <small>
+                            {ref.author && `${ref.author} · `}
+                            {timestamp(ref.date)}
+                          </small>
+                        </div>
+                        {ref.keys.map((id) => (
+                          <button key={id} className="ref-issue" onClick={() => open(id)}>
+                            {id}
+                          </button>
+                        ))}
+                        <code>{ref.id.slice(0, 7)}</code>
+                        <CopyButton label="Copy SHA" text={ref.id} />
+                      </div>
+                    ))
+                  )}
+                  {!refs.length && !r.error && <Empty title="No matching branches or commits" />}
+                </section>
+              );
+            })}
+            {!visible.length && !busy && (
+              <Empty title="No repository connected">
+                <button className="control" onClick={() => edit(project ?? data.projects[0])}>
+                  <FolderGit2 />
+                  Connect repository
+                </button>
+              </Empty>
+            )}
+          </div>
+        </>
+      )}
     </>
   );
 }

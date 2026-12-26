@@ -22,6 +22,7 @@ import { home, openDatabase, snapshot } from "./storage";
 import { Synchronizer } from "./sync";
 import { checkSession, checkSessions, initSessions, launch, session, startAssigned } from "./t3";
 import { Problem, Tracker } from "./tracker";
+import { removeWorktree, worktrees } from "./worktrees";
 
 process.umask(0o077);
 const db = openDatabase();
@@ -103,6 +104,8 @@ async function dispatch(req: IncomingMessage, url: URL) {
         return service.detail(issueKey.parse(url.searchParams.get("key")));
       case "/api/discovery":
         return discovery(service, url.searchParams.has("refresh"));
+      case "/api/worktrees":
+        return worktrees(service, projectKey.parse(url.searchParams.get("project")));
       case "/api/git":
         return repositories(service);
       case "/api/config":
@@ -125,6 +128,9 @@ async function dispatch(req: IncomingMessage, url: URL) {
   if (req.method === "POST") {
     const input = await body(req);
     switch (path) {
+      case "/api/remove-worktree":
+        return removeWorktree(service, input);
+
       case "/api/diff": {
         const request = diffRequest.parse(input);
         return request.type === "review" ? reviews.diff(service, request) : linkedDiff(service, request);

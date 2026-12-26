@@ -273,6 +273,19 @@ export interface Session {
   link: string | null;
 }
 
+export const worktreeRemoval = z.object({
+  project: projectKey,
+  path: z.string().min(1),
+  head: z.string().regex(/^[a-f0-9]{40,64}$/),
+  branch: z.string().min(1),
+  identity: z.string().min(1),
+});
+export type Worktree = z.infer<typeof worktreeRemoval> & {
+  bytes: number | null;
+  activity: number | null;
+  protection: string;
+};
+
 const revision = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 export const diffRequest = z.discriminatedUnion("type", [
   z.object({ key: issueKey, type: z.literal("commit"), id: revision }),
