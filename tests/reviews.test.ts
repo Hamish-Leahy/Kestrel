@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { conflictReport } from "../src/server/conflicts";
 import { Reviews } from "../src/server/reviews";
+import { secretIn } from "../src/server/secrets";
 import { openDatabase } from "../src/server/storage";
 import { refreshSession, resolveConflicts, reviewReport, session } from "../src/server/t3";
 import { Tracker } from "../src/server/tracker";
@@ -630,4 +631,85 @@ test("diff matches the exact review tree and rejects stale previews", async (t) 
   assert.equal(git(tree, "diff", "--cached", "--name-only"), "");
   writeFileSync(join(tree, "new file.txt"), "later");
   await assert.rejects(reviews.diff(tracker, request), /Reload the review/);
+});
+
+// Assembled at runtime so this file passes the check it tests.
+const random = "q7Zt2LmX9vRb4KcW8nYd3HsJ6pFg5TaU1eQo";
+const githubToken = `ghp_${random}`;
+
+test("secrets in file contents block preview and publishing without revealing the value", async (t) => {
+  const { db, tracker, key, version, reviews, tree, git, actions, preview } = setup(t);
+  const input = await preview();
+  const file = join(tree, "new file.txt");
+  const blocks = async (place: string) => {
+    for (const attempt of [preview, () => reviews.approve(tracker, input)])
+      await assert.rejects(attempt(), (error: Error) => {
+        assert.ok(error.message.includes(`GitHub token at ${place}.`), error.message);
+        assert.ok(!error.message.includes(random));
+        return true;
+      });
+  };
+  // Uncommitted, below lines that resemble diff headers, with no final newline.
+  writeFileSync(file, `one\r\n++ b/decoy.txt\n@@ -1 +90 @@\nkey ${githubToken}`);
+  await blocks("new file.txt:4");
+  git(tree, "add", ".");
+  git(tree, "commit", "-qm", "Committed secret");
+  await blocks("new file.txt:4");
+  // Hidden from ordinary diffs, and larger than the command output limit.
+  writeFileSync(join(tree, ".gitattributes"), "*.txt -diff\n");
+  writeFileSync(file, `${"filler line\n".repeat(800_000)}${githubToken}\n`);
+  await blocks("new file.txt:800001");
+  assert.deepEqual(actions, []);
+  assert.equal(tracker.get(key).version, version);
+  assert.ok(!JSON.stringify(tracker.detail(key)).includes(random));
+  assert.equal(db.prepare("SELECT count(*) AS n FROM pull_requests").get()?.n, 0);
+  writeFileSync(file, "token = process.env.GITHUB_TOKEN\n");
+  assert.ok((await preview()).tree);
+});
+
+test("removing an existing secret can be published", async (t) => {
+  const { root, tree, git, preview, branch } = setup(t);
+  writeFileSync(join(root, "README.md"), `${githubToken}\n`);
+  git(root, "commit", "-qam", "Old secret");
+  git(root, "update-ref", "refs/remotes/origin/main", "HEAD");
+  git(tree, "reset", "-q", "--hard", "main");
+  assert.equal(git(tree, "branch", "--show-current"), branch);
+  writeFileSync(join(tree, "README.md"), "clean\n");
+  assert.ok((await preview()).tree);
+});
+
+test("secret detection covers common formats and ignores references and placeholders", () => {
+  const upper = random.toUpperCase().replace(/[^A-Z2-7]/g, "");
+  for (const [kind, line] of [
+    ["private key", `${"-".repeat(5)}BEGIN OPENSSH PRIVATE KEY-----`],
+    ["private key", `key = "${"-".repeat(5)}BEGIN PRIVATE KEY-----\\nMII"`],
+    ["GitHub token", `url = https://user:${githubToken}@github.com/a/b`],
+    ["GitHub token", `github_pat_${random}${random}`],
+    ["AWS access key", `id: AKIA${upper.slice(0, 16)}`],
+    ["AWS secret key", `aws_secret_access_key = ${random.slice(0, 20)}/${random.slice(0, 19)}`],
+    ["Google credential", `"AIza${random.slice(0, 35)}"`],
+    ["Slack token", `xoxb-${random}`],
+    ["Stripe key", `sk_live_${random}`],
+    ["AI provider key", `sk-ant-${random}`],
+    ["npm token", `//registry.npmjs.org/:_authToken=npm_${random}`],
+    ["hard-coded credential", `const apiKey: string = "${random}";`],
+    ["hard-coded credential", `"client_secret": "${random}",`],
+    ["hard-coded credential", `SERVICE_TOKEN=${random}`],
+    ["hard-coded credential", `Authorization: Bearer ${random}`],
+    ["hard-coded credential", `token = "your-token-here-and-now", password = "${random}"`],
+  ])
+    assert.equal(secretIn(line), kind, line);
+  for (const line of [
+    `ghp_${"x".repeat(36)}`,
+    "AKIAIOSFODNN7EXAMPLE",
+    "const token = process.env.GITHUB_TOKEN_2024_V2;",
+    "accessToken = await createAccessToken2024v2Request(input)",
+    'tokenUrl: "https://example.com/oauth2/v2.0/token"',
+    'password: "your-password-goes-here-1234"',
+    'secretName: "kestrel-review-secret-2026-v2"',
+    'tokenId: "123e4567-e89b-12d3-a456-426614174000"',
+    `"integrity": "sha512-${random}${random}=="`,
+    `const revision = "${"0123456789abcdef".repeat(2)}";`,
+  ])
+    assert.equal(secretIn(line), undefined, line);
 });

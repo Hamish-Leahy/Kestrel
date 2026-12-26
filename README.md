@@ -206,6 +206,8 @@ Plans and documents live in the same SQLite database as issues. Connected MCP cl
 5. On an issue with a linked worktree, **Mark reviewed** is the publishing action. It commits outstanding changes in the dedicated worktree, including non-ignored new files, pushes the reviewed branch, and creates or reconnects a GitHub PR targeting `origin/main`. The server resolves renamed repositories before writing. It checks the previewed tree and branch, pins the PR head, waits for checks and approvals and prefers a squash merge when available. It never force-pushes or bypasses branch rules.
 6. The local service rechecks pending PRs every 30 seconds while your Mac is awake. Use **Pause auto-merge** while waiting to stop Kestrel's pending action. Failures and changed heads require another review. The PR link, activity and alerts stay with the ticket. Only a confirmed merge completes this workflow and moves the ticket to **Done**. The main checkout is left alone. Fetch or pull changes there on your own schedule.
 
+Kestrel blocks the review and names the file and line when the added lines contain a likely secret, such as a provider token, private key or hard-coded credential. It never shows the value. Remove the secret to continue, and rotate it if it is real. The check covers the final reviewed files, not earlier commits on the branch, and cannot recognize every secret.
+
 Publishing requires a GitHub origin with a matching push destination, a fetched `origin/main`, a Git author identity, and permission to push and merge. Reviews with no linked T3 worktree can be completed locally. Only connect trusted repositories. Git commands can run local repository hooks and filters.
 
 </details>

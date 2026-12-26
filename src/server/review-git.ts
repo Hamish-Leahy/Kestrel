@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Approval, Issue, ReviewPlan, Session } from "../shared/model";
 import { repoRoot } from "./git";
+import { checkSecrets } from "./secrets";
 import { githubOrigin } from "./sync";
 import { Problem } from "./tracker";
 
@@ -147,6 +148,7 @@ export async function inspectChanges(root: string, issue: Issue, current: Sessio
     throw new Problem(
       "The changes include a potential credential file. Review and remove it before publishing.",
     );
+  await checkSecrets(root, base, tree);
   const stats = (await local(root, "diff", "--shortstat", base, tree)).trim();
   return { root, worktree, dirty, originRepo: repo, repo, branch, head, tree, base, files, stats };
 }
