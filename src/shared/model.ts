@@ -240,6 +240,14 @@ export const search = z.strictObject({
   limit: z.number().int().min(1).max(100).default(30),
   offset: z.number().int().nonnegative().default(0),
 });
+export const searchAll = z.strictObject({ query: search.shape.query.unwrap().min(1) });
+// Highlights wrap each matched term in these characters, which do not occur in ordinary text.
+export const matchStart = "\u0001";
+export const matchEnd = "\u0002";
+export type SearchMatch = { title: string; excerpt: string } & (
+  | { issue: string; plan: null }
+  | { issue: null; plan: number }
+);
 export type Project = z.infer<typeof project>;
 export type Draft = z.infer<typeof createIssue>;
 export type Changes = z.infer<typeof changes>;

@@ -1222,6 +1222,20 @@ form .title-field {
 .results small {
   white-space: nowrap;
 }
+.match-text {
+  display: grid;
+  min-width: 0;
+  text-align: left;
+}
+.match-excerpt {
+  font-size: 12px;
+  color: var(--muted);
+}
+.results mark {
+  background: var(--tint);
+  color: var(--accent);
+  border-radius: 3px;
+}
 .results p {
   margin: 12px;
   color: var(--muted);

@@ -15,6 +15,8 @@ import {
   issueBatch,
   issueStage,
   itemType,
+  matchEnd,
+  matchStart,
   type Options,
   type Plan,
   type Project,
@@ -26,10 +28,12 @@ import {
   promotePlan,
   readAlert,
   removalBlock,
+  type SearchMatch,
   type SpaceInfo,
   type State,
   type StopTarget,
   type search,
+  searchAll,
   searchPlans,
   stopTarget,
   updateIssue,
@@ -70,6 +74,18 @@ const selectPlan = `SELECT a.id,a.kind,a.title,a.description,a.criteria,a.priori
   WHERE a.workspace=? AND (a.project IS NULL OR (p.workspace=a.workspace AND p.archived=0))`;
 function planFromRow(row: Record<string, unknown>): Plan {
   return { ...row, archived: !!row.archived } as Plan;
+}
+// Quote every word so FTS5 operators stay literal. Each word matches as a prefix.
+function searchTerms(query: string) {
+  return query
+    .replaceAll("\0", " ")
+    .split(/\s+/)
+    .filter((word) => /[\p{L}\p{N}]/u.test(word))
+    .map((word) => `"${word.replaceAll('"', '""')}"*`);
+}
+function readable(match: SearchMatch) {
+  const mark = (text: string) => text.replaceAll(matchStart, "<mark>").replaceAll(matchEnd, "</mark>");
+  return { title: mark(match.title), excerpt: mark(match.excerpt) };
 }
 function display(value: unknown) {
   if (Array.isArray(value)) return value.join(", ") || "none";
@@ -362,27 +378,30 @@ export class Tracker {
   }
   searchPlans(input: z.input<typeof searchPlans>) {
     const f = searchPlans.parse(input);
-    const query = f.query?.toLowerCase();
-    const results = this.plans().filter(
+    const plans = this.plans().filter(
       (p) =>
         (f.includeArchived || !p.archived) &&
         (f.needsReview === undefined || !!p.reviewSource === f.needsReview) &&
         (!f.assignee || p.assignee === f.assignee) &&
         (!f.kind || p.kind === f.kind) &&
         (!f.horizon || p.horizon === f.horizon) &&
-        (!f.project || p.project === f.project) &&
-        (!query ||
-          [p.kind, p.title, p.description, p.criteria, p.project, p.issue]
-            .join(" ")
-            .toLowerCase()
-            .includes(query)),
+        (!f.project || p.project === f.project),
+    );
+    const results = this.rank(
+      plans,
+      f.query,
+      (match) => match.plan,
+      (p) => p.id,
     );
     return {
       total: results.length,
-      plans: results.slice(f.offset, f.offset + f.limit).map(({ description, criteria, ...p }) => ({
-        ...p,
-        summary: truncate(description || criteria, 200),
-      })),
+      plans: results
+        .slice(f.offset, f.offset + f.limit)
+        .map(({ item: { description, criteria, ...p }, match }) => ({
+          ...p,
+          summary: truncate(description || criteria, 200),
+          ...(match && { match: readable(match) }),
+        })),
     };
   }
   private reviewSource(kind: Plan["kind"], generated: boolean) {
@@ -506,8 +525,7 @@ export class Tracker {
     return this.db.prepare(`${selectIssue} ORDER BY i.rowid DESC`).all(this.space).map(issueFromRow);
   }
   search(filter: z.infer<typeof search>) {
-    const query = filter.query?.toLowerCase();
-    const results = this.issues().filter(
+    const issues = this.issues().filter(
       (i) =>
         (filter.includeArchived || !i.archived) &&
         (filter.includeExamples || !i.example) &&
@@ -515,15 +533,70 @@ export class Tracker {
         (!filter.status || i.status === filter.status) &&
         (!filter.assignee || i.assignee === filter.assignee) &&
         (!filter.priority || i.priority === filter.priority) &&
-        (!filter.label || i.labels.includes(filter.label)) &&
-        (!query || [i.key, i.title, i.description, ...i.labels].join(" ").toLowerCase().includes(query)),
+        (!filter.label || i.labels.includes(filter.label)),
+    );
+    const results = this.rank(
+      issues,
+      filter.query,
+      (match) => match.issue,
+      (i) => i.key,
     );
     return {
       total: results.length,
       issues: results
         .slice(filter.offset, filter.offset + filter.limit)
-        .map(({ description, ...i }) => ({ ...i, summary: truncate(description, 200) })),
+        .map(({ item: { description, ...i }, match }) => ({
+          ...i,
+          summary: truncate(description, 200),
+          ...(match && { match: readable(match) }),
+        })),
     };
+  }
+  searchAll(input: z.input<typeof searchAll>) {
+    return { matches: this.matches(searchAll.parse(input).query).slice(0, 90) };
+  }
+  private rank<T, K>(
+    items: T[],
+    query: string | undefined,
+    matchId: (match: SearchMatch) => K | null,
+    itemId: (item: T) => K,
+  ): { item: T; match?: SearchMatch }[] {
+    if (!query) return items.map((item) => ({ item }));
+    const byId = new Map<K | null, T>(items.map((item) => [itemId(item), item]));
+    return this.matches(query).flatMap((match) => {
+      const item = byId.get(matchId(match));
+      return item ? [{ item, match }] : [];
+    });
+  }
+  // The one relevance order for the UI and MCP: an exact key, then every word in the title,
+  // any word in the title, and the rest. BM25 alone lets short descriptions beat long titles.
+  private matches(query: string) {
+    const terms = searchTerms(query);
+    if (!terms.length) return [];
+    const title = (operator: string) => `title:(${terms.join(operator)})`;
+    return this.db
+      .prepare(`SELECT d.issue,d.plan,highlight(search_index,1,?,?) title,
+        snippet(search_index,3,?,?,'…',24) excerpt
+      FROM search_index JOIN search_docs d ON d.id=search_index.rowid
+        LEFT JOIN issues i ON i.key=d.issue LEFT JOIN plans a ON a.id=d.plan
+        LEFT JOIN projects p ON p.key=coalesce(i.project,a.project)
+      WHERE search_index MATCH ? AND coalesce(p.workspace,a.workspace)=? AND coalesce(p.archived,0)=0
+      ORDER BY coalesce(d.issue=upper(?),0) DESC,
+        search_index.rowid IN (SELECT rowid FROM search_index WHERE search_index MATCH ?) DESC,
+        search_index.rowid IN (SELECT rowid FROM search_index WHERE search_index MATCH ?) DESC,
+        coalesce(i.archived,a.archived),bm25(search_index,8,10,4,1),
+        coalesce(i.updated,a.updated) DESC,d.id DESC`)
+      .all(
+        matchStart,
+        matchEnd,
+        matchStart,
+        matchEnd,
+        terms.join(" AND "),
+        this.space,
+        query.trim(),
+        title(" AND "),
+        title(" OR "),
+      ) as unknown as SearchMatch[];
   }
   get(key: string) {
     const row = this.db.prepare(`${selectIssue} AND i.key=?`).get(this.space, key);
