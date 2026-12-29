@@ -79,6 +79,7 @@ export const issueFields = z
   })
   .strict();
 export const createIssue = issueFields.extend({ project: projectKey });
+export const createIssues = z.strictObject({ items: z.array(createIssue).min(1).max(25) });
 export const roadmapKinds = ["Idea", "Feature", "Task", "Bug", "Research", "Note"] as const;
 export const planKinds = [...roadmapKinds, "Documentation"] as const;
 export const itemType = z.enum(["Issue", ...planKinds]);

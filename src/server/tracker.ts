@@ -4,6 +4,7 @@ import {
   type Changes,
   comment,
   createIssue,
+  createIssues,
   createPlan,
   type Detail,
   type Draft,
@@ -657,6 +658,23 @@ export class Tracker {
   create(input: Draft) {
     const d = createIssue.parse(input);
     return transaction(this.db, () => this.insertIssue(d, "Created this issue"));
+  }
+  createMany(input: z.input<typeof createIssues>["items"]) {
+    const { items } = createIssues.parse({ items: input });
+    return transaction(this.db, () => {
+      // Check every item before allocating keys, so no item can link to a key from this batch.
+      items.forEach((item, index) => {
+        try {
+          this.project(item.project);
+          this.validateLinks("", item);
+        } catch (error) {
+          if (error instanceof Problem)
+            throw new Problem(`Item ${index + 1}: ${error.message}`, error.status);
+          throw error;
+        }
+      });
+      return items.map((item) => this.insertIssue(item, "Created this issue"));
+    });
   }
   private insertIssue(d: Draft, message: string) {
     this.project(d.project);

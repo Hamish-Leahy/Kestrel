@@ -7,7 +7,7 @@ Open **MCP server** in the sidebar and copy the generated stdio configuration. T
 | Goal | Tools |
 | --- | --- |
 | Locate work | `list_workspaces`, `search_issues`, `get_issue` |
-| Maintain tickets | `create_issue`, `update_issue`, `add_comment` |
+| Maintain tickets | `create_issue`, `create_issues`, `update_issue`, `add_comment` |
 | Claim a task | `claim_next` |
 | Track changes | `activity_since`, `git_activity` |
 
