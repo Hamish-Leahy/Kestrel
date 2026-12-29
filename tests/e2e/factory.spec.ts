@@ -82,7 +82,7 @@ test("Factory Kanban renders all 6 lanes, seeded cards, and live SSE updates cle
   const liveTitle = "Live SSE synced factory task";
   const created = await request.post("/api/create?workspace=team", {
     headers: { "x-kestrel": "local" },
-    data: { project: "KES", title: liveTitle, status: "Todo", assignee: "AI" },
+    data: { project: "KES", title: liveTitle, status: "Todo", assignee: "Unassigned" },
   });
   expect(created.ok()).toBeTruthy();
 
