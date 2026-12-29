@@ -588,6 +588,7 @@ server.listen(app ? 0 : Number(process.env.KESTREL_PORT || 4317), "127.0.0.1", (
 
 function stop() {
   services?.stopFactoryTimers();
+  services?.factory.shutdown();
   services?.factoryHub.close();
   if (app) {
     // No client can keep the unlocked database alive after the native window closes.

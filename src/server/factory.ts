@@ -1874,18 +1874,32 @@ export class FactoryEngine {
       if (closed(issue) || issue.archived || issue.example) {
         const leased = this.leaseRun(tracker, run, DEFAULT_LEASE_MS);
         if (leased) {
-          tracker.updateFactoryRun(
-            leased.id,
-            {
-              status: "canceled",
-              leaseUntil: 0,
-              finishedAt: this.nowIso(),
-              error: "Issue is no longer open.",
-            },
-            leased.leaseUntil,
-          );
-          if (leased.stage === "deconflict") {
-            this.releaseResolvingGroup(tracker, issue.key, false);
+          if (leased.stage === "integrate" && issue.prStatus === "Merged") {
+            tracker.updateFactoryRun(
+              leased.id,
+              {
+                status: "passed",
+                leaseUntil: 0,
+                finishedAt: this.nowIso(),
+                summary: issue.prMessage ?? "PR merged into main.",
+                error: null,
+              },
+              leased.leaseUntil,
+            );
+          } else {
+            tracker.updateFactoryRun(
+              leased.id,
+              {
+                status: "canceled",
+                leaseUntil: 0,
+                finishedAt: this.nowIso(),
+                error: "Issue is no longer open.",
+              },
+              leased.leaseUntil,
+            );
+            if (leased.stage === "deconflict") {
+              this.releaseResolvingGroup(tracker, issue.key, false);
+            }
           }
           mutated.add(tracker.space);
         }
@@ -2991,34 +3005,73 @@ export class FactoryEngine {
     const canceledRunKeys = canceledRuns.map((r) => r.key);
     const stoppedKeys = new Set(canceledRunKeys);
 
-    const targets: StopTarget[] = [];
+    const validTargets: StopTarget[] = [];
+    const preFailures: { key: string; message: string }[] = [];
     for (const issue of tracker.issues()) {
       if (issue.archived || (targetProject !== null && issue.project !== targetProject)) continue;
       const target = stopTarget(issue);
-      if (target) targets.push({ key: issue.key, version: issue.version, target });
+      if (!target) continue;
+      const item: StopTarget = { key: issue.key, version: issue.version, target };
+      try {
+        tracker.checkStop(item);
+        validTargets.push(item);
+      } catch (error) {
+        preFailures.push({ key: item.key, message: errorMessage(error) });
+      }
+    }
+    const validKeys = new Set(validTargets.map((t) => t.key));
+    const safeTargets: StopTarget[] = [];
+    for (const item of validTargets) {
+      if (item.target === "session") {
+        const issue = tracker.get(item.key);
+        const leader = issue.resolvingKey || issue.key;
+        const peers = this.db
+          .prepare("SELECT key FROM pull_requests WHERE resolvingKey=?")
+          .all(leader) as { key: unknown }[];
+        const missing = peers.find((p) => !validKeys.has(String(p.key)));
+        if (missing) {
+          preFailures.push({
+            key: item.key,
+            message: `Shared T3 session on ${leader} also includes ${String(missing.key)} outside this stop scope.`,
+          });
+          continue;
+        }
+      }
+      safeTargets.push(item);
     }
 
     let result: FactoryStopAllResult;
-    if (targets.length > 0) {
-      const stopResult = await this.stopSessionsFn(tracker, targets);
-      if ("authorize" in stopResult) {
-        result = {
-          stopped: Math.max(canceledRunKeys.length, stoppedKeys.size),
-          authorize: stopResult.authorize,
-          failures: [],
-        };
-      } else {
-        const failedKeys = new Set(stopResult.failures.map((f) => f.key));
-        for (const target of targets) {
-          if (!failedKeys.has(target.key)) stoppedKeys.add(target.key);
+    if (safeTargets.length > 0) {
+      try {
+        const stopResult = await this.stopSessionsFn(tracker, safeTargets);
+        if ("authorize" in stopResult) {
+          result = {
+            stopped: Math.max(canceledRunKeys.length, stoppedKeys.size),
+            authorize: stopResult.authorize,
+            failures: preFailures,
+          };
+        } else {
+          const failedKeys = new Set(stopResult.failures.map((f) => f.key));
+          for (const target of safeTargets) {
+            if (!failedKeys.has(target.key)) stoppedKeys.add(target.key);
+          }
+          result = {
+            stopped: Math.max(canceledRunKeys.length, stoppedKeys.size),
+            failures: [...preFailures, ...stopResult.failures],
+          };
         }
+      } catch (error) {
+        const message = errorMessage(error);
         result = {
           stopped: Math.max(canceledRunKeys.length, stoppedKeys.size),
-          failures: stopResult.failures,
+          failures: [...preFailures, ...safeTargets.map((t) => ({ key: t.key, message }))],
         };
       }
     } else {
-      result = { stopped: Math.max(canceledRunKeys.length, stoppedKeys.size), failures: [] };
+      result = {
+        stopped: Math.max(canceledRunKeys.length, stoppedKeys.size),
+        failures: preFailures,
+      };
     }
 
     for (const row of canceledRuns) {

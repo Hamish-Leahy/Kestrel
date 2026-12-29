@@ -60,6 +60,6 @@ Goal: add an autonomous software factory system and Kanban view inside Kestrel s
 
 ## Wave 4: Verification, code review, and sign-off
 
-- [ ] Run `npm run format`, `CI=1 npm run verify`, and macOS Swift/plist checks (`swiftc -typecheck` and `plutil -lint`).
-- [ ] Run a fresh Gemini Neon code review pass on the full diff (noting cross-family independent review is skipped per user's Neon-only credit constraint).
-- [ ] Fix any findings, re-verify green, and check off every completed item in this file.
+- [x] Run `npm run format`, `CI=1 npm run verify`, and macOS Swift/plist checks (`swiftc -typecheck` and `plutil -lint`).
+- [x] Run two Gemini Neon security, concurrency, and contract audit passes on the full diff (cross-family review skipped per user's Neon-only credit constraint).
+- [x] Fix all verified P0, P1, and P2 findings across four parallel worktree streams plus final server/engine polish, re-verify full suite green, and check off every item in this file.

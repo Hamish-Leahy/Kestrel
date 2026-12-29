@@ -1984,8 +1984,8 @@ test("collectStageCandidates skips issues reassigned away from AI", async (t) =>
 
   const meFresh = tracker.get(reassignedToMe.key);
   tracker.update({ key: meFresh.key, version: meFresh.version, changes: { assignee: "Me" } });
-  const unFresh = tracker.get(unassigned.key);
-  tracker.update({ key: unFresh.key, version: unFresh.version, changes: { assignee: "Unassigned" } });
+  // Simulate a stale queued run where assignee changed directly in SQLite so collectStageCandidates is exercised too.
+  db.prepare("UPDATE issues SET assignee='Unassigned' WHERE key=?").run(unassigned.key);
 
   const launched: string[] = [];
   const engine = new FactoryEngine(db, {
@@ -2003,8 +2003,67 @@ test("collectStageCandidates skips issues reassigned away from AI", async (t) =>
 
   await engine.tick();
   assert.deepEqual(launched, [stillAi.key]);
-  assert.equal(tracker.latestFactoryRun(reassignedToMe.key)?.status, "queued");
+  assert.equal(tracker.latestFactoryRun(reassignedToMe.key)?.status, "canceled");
   assert.equal(tracker.latestFactoryRun(unassigned.key)?.status, "queued");
+});
+
+test("collectStageCandidates marks merged integrate runs passed and stopAll isolates busy targets", async (t) => {
+  const { db, tracker, create } = setupDb(t);
+  tracker.saveFactory({
+    project: "KES",
+    mode: "running",
+    autonomy: "auto_merge",
+    maxConcurrency: 4,
+    providerPool: ["codex/gpt-6.3-astra"],
+    verifyCommand: "",
+    maxAttempts: 2,
+  });
+
+  const mergedIssue = create("Already merged by pollReviews", { assignee: "AI" });
+  const [integrateRun] = tracker.enqueueFactoryRuns({
+    keys: [mergedIssue.key],
+    stage: "integrate",
+  });
+  assert.equal(integrateRun.stage, "integrate");
+  db.prepare("UPDATE issues SET status='Done' WHERE key=?").run(mergedIssue.key);
+  db.prepare(
+    `INSERT INTO pull_requests(key,repo,branch,sha,number,status,message,lease)
+     VALUES(?,'org/repo','kestrel/kes-1-12345678','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',12,'Merged','PR #12 merged into main.',0)`,
+  ).run(mergedIssue.key);
+
+  const busyPrIssue = create("Busy PR lease", { assignee: "AI", status: "In review" });
+  db.prepare(
+    `INSERT INTO pull_requests(key,repo,branch,sha,number,status,message,lease)
+     VALUES(?,'org/repo','kestrel/kes-2-12345678','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',13,'Waiting','Waiting for checks.',?)`,
+  ).run(busyPrIssue.key, Date.now() + 60_000);
+
+  const activeSessionIssue = create("Active session to interrupt", {
+    assignee: "AI",
+    status: "In progress",
+  });
+  db.prepare(
+    `INSERT INTO resolution_sessions(key,thread,link,status,branch,started,model)
+     VALUES(?,'thr-active-stop',NULL,'running','kestrel/kes-3-12345678',?,'codex/gpt-6.3-astra')`,
+  ).run(activeSessionIssue.key, new Date().toISOString());
+
+  const stoppedTargets: string[] = [];
+  const engine = new FactoryEngine(db, {
+    syncStages: true,
+    stopSessions: async (_tracker, targets) => {
+      for (const item of targets) stoppedTargets.push(item.key);
+      return { failures: [] };
+    },
+  });
+
+  await engine.tick();
+  const afterTick = tracker.latestFactoryRun(mergedIssue.key);
+  assert.equal(afterTick?.status, "passed");
+  assert.match(afterTick?.summary ?? "", /PR #12 merged/);
+
+  const stopRes = await engine.stopAll(tracker, "KES");
+  assert.deepEqual(stoppedTargets, [activeSessionIssue.key]);
+  assert.equal(stopRes.failures.length, 1);
+  assert.equal(stopRes.failures[0].key, busyPrIssue.key);
 });
 
 test("reconcileRunningT3Runs reclaims missing threads after 2-minute grace window and deleted threads immediately", async (t) => {
