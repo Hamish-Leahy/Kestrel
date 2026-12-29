@@ -10,6 +10,7 @@ import {
   CircleUserRound,
   ClipboardCheck,
   Coins,
+  Factory,
   FolderKanban,
   GitBranch,
   House,
@@ -39,6 +40,7 @@ import type {
   Workspace,
 } from "../shared/model";
 import { desktopEnabled } from "./desktop";
+import { FactoryView } from "./factory";
 import { IssueDetail } from "./issue";
 import { collections } from "./item-types";
 import { CreateItem, NewItem } from "./new-item";
@@ -79,6 +81,7 @@ const navigation = {
   reviews: { name: "AI review", icon: ClipboardCheck },
   mine: { name: "My work", icon: CircleUserRound },
   ai: { name: "AI queue", icon: Sparkles },
+  factory: { name: "Factory", icon: Factory },
   issues: { name: "All issues", icon: Layers3 },
   projects: { name: "Projects", icon: FolderKanban },
   git: { name: "Git activity", icon: GitBranch },
@@ -287,7 +290,9 @@ function App() {
       ? data?.projects.find((p) => p.key === "PER")?.key
       : undefined);
   const issuePage = current === "issues" || tab === "issues";
-  const defaultType = collection ?? (issuePage ? "Issue" : (data?.options.lastItemType ?? "Idea"));
+  const defaultType =
+    collection ??
+    (issuePage || current === "factory" ? "Issue" : (data?.options.lastItemType ?? "Idea"));
   const remember = useCallback(
     (type: ItemType) => {
       if (data?.options.lastItemType === type) return;
@@ -362,7 +367,7 @@ function App() {
         e.altKey ||
         overlay ||
         selectedPlan ||
-        document.querySelector(".popup, .issue-confirm[open]")
+        document.querySelector(".popup, dialog[open]")
       )
         return;
       if ((e.metaKey || e.ctrlKey) && e.key === "k") {
@@ -560,6 +565,7 @@ function App() {
               {navButton("home")}
               {navButton("mine")}
               {navButton("ai")}
+              {navButton("factory")}
               {navButton("reviews")}
               <div className="navhead">Workspace</div>
               {navButton("issues")}
@@ -694,6 +700,14 @@ function App() {
                 openPlan={openPlan}
                 openIssue={openIssue}
                 refresh={refresh}
+              />
+            ) : current === "factory" ? (
+              <FactoryView
+                key={space}
+                data={data}
+                openIssue={openIssue}
+                createIssue={newIssue}
+                refreshApp={refresh}
               />
             ) : current === "tokens" ? (
               <Tokens
