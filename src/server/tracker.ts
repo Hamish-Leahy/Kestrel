@@ -1,4 +1,5 @@
 import type { z } from "zod";
+import { nextCronRun } from "../shared/cron-schedule";
 import {
   archiveDone,
   type Changes,
@@ -793,6 +794,12 @@ export class Tracker {
       i.status === "Canceled"
     )
       return;
+    if (
+      this.db
+        .prepare("SELECT 1 FROM factories WHERE workspace=? AND (project IS NULL OR project=?) LIMIT 1")
+        .get(this.space, i.project)
+    )
+      return;
     this.db
       .prepare("INSERT OR IGNORE INTO ai_jobs(key,status,created) VALUES(?,'Queued',?)")
       .run(key, new Date().toISOString());
@@ -983,6 +990,7 @@ export class Tracker {
     });
     if (!messages.length) return;
     if (next.assignee !== "AI" || next.status !== "In progress" || next.archived) next.agent = null;
+    const now = new Date().toISOString();
     this.db
       .prepare(`UPDATE issues SET title=?,description=?,status=?,priority=?,assignee=?,labels=?,due=?,parent=?,blockedBy=?,
         archived=?,agent=?,reviewer=?,modelOverride=?,version=version+1,example=0,updated=? WHERE key=?`)
@@ -1000,7 +1008,7 @@ export class Tracker {
         next.agent,
         next.reviewer,
         next.modelOverride ?? null,
-        new Date().toISOString(),
+        now,
         key,
       );
     if (
@@ -1010,6 +1018,13 @@ export class Tracker {
     )
       this.db.prepare("DELETE FROM ai_jobs WHERE key=?").run(key);
     else if (old.assignee !== "AI") this.schedule(key);
+    if (next.assignee !== "AI" || next.archived || closed(next))
+      this.db
+        .prepare(
+          `UPDATE factory_runs SET status='canceled',leaseUntil=0,nextRetryAt=NULL,finishedAt=?,error='Issue reassigned or closed'
+          WHERE issueKey=? AND status IN ('queued','leased','running','retry_wait')`,
+        )
+        .run(now, key);
     if (next.archived || next.assignee !== old.assignee || next.status !== old.status)
       this.db.prepare("UPDATE alerts SET seen=1 WHERE key=?").run(key);
     this.record(key, "changed", messages.join("\n"));
@@ -1041,7 +1056,12 @@ export class Tracker {
           (!i.blockedBy ||
             !!this.db
               .prepare("SELECT 1 FROM issues WHERE key=? AND status IN ('Done','Canceled')")
-              .get(i.blockedBy)),
+              .get(i.blockedBy)) &&
+          !this.db
+            .prepare(
+              "SELECT 1 FROM factory_runs WHERE issueKey=? AND status IN ('queued','leased','running','retry_wait') LIMIT 1",
+            )
+            .get(i.key),
       );
       const next = candidates
         .reverse()
@@ -1445,15 +1465,27 @@ export class Tracker {
       const old = this.cronJob(patch.id);
       const project = patch.project !== undefined ? patch.project : old.project;
       if (project !== null) this.project(project);
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const schedule = patch.schedule !== undefined ? patch.schedule : old.schedule;
+      const enabled = patch.enabled !== undefined ? patch.enabled : old.enabled;
+      let resolvedNextRunAt = nextRunAt !== undefined ? nextRunAt.trim() : old.nextRunAt;
+      if (nextRunAt === undefined && !old.enabled && enabled && old.nextRunAt <= nowIso) {
+        try {
+          resolvedNextRunAt = nextCronRun(schedule, now).toISOString();
+        } catch (error) {
+          throw new Problem(error instanceof Error ? error.message : "Invalid cron schedule", 400);
+        }
+      }
       const next = {
         project,
         name: patch.name !== undefined ? patch.name : old.name,
-        schedule: patch.schedule !== undefined ? patch.schedule : old.schedule,
+        schedule,
         kind: patch.kind !== undefined ? patch.kind : old.kind,
         prompt: patch.prompt !== undefined ? patch.prompt : old.prompt,
         modelOverride: patch.modelOverride !== undefined ? patch.modelOverride : old.modelOverride,
-        enabled: patch.enabled !== undefined ? patch.enabled : old.enabled,
-        nextRunAt: nextRunAt !== undefined ? nextRunAt.trim() : old.nextRunAt,
+        enabled,
+        nextRunAt: resolvedNextRunAt,
       };
       if (!next.nextRunAt) throw new Problem("Provide nextRunAt");
       this.db
@@ -1469,7 +1501,7 @@ export class Tracker {
           next.modelOverride,
           +next.enabled,
           next.nextRunAt,
-          new Date().toISOString(),
+          nowIso,
           patch.id,
         );
       this.touch();
@@ -1556,22 +1588,35 @@ export class Tracker {
       return cronRunFromRow(updated);
     });
   }
-  factorySnapshot(telemetryOverrides?: Partial<FactoryTelemetry>): FactorySnapshot {
+  factorySnapshot(
+    telemetryOverrides?: Partial<FactoryTelemetry>,
+    project?: string | null,
+  ): FactorySnapshot {
+    const scopedProject =
+      project === undefined || project === null ? null : this.project(projectKey.parse(project)).key;
     const now = new Date().toISOString();
     const todayUtcStart = `${now.slice(0, 10)}T00:00:00.000Z`;
-    const persisted = this.factories();
+    const persisted = this.db
+      .prepare(
+        `${selectFactory} AND (? IS NULL OR f.project IS NULL OR f.project=?) ORDER BY f.project IS NOT NULL,f.project`,
+      )
+      .all(this.space, scopedProject, scopedProject)
+      .map(factoryFromRow);
     const defaultConfig = persisted.find((c) => c.project === null) ?? this.factoryConfig(null);
     const configs = persisted.some((c) => c.project === null)
       ? persisted
       : [defaultConfig, ...persisted];
-    const allIssues = this.issues();
-    const issueByKey = new Map(allIssues.map((i) => [i.key, i]));
+    const scopedIssues = this.db
+      .prepare(`${selectIssue} AND (? IS NULL OR i.project=?) ORDER BY i.rowid DESC`)
+      .all(this.space, scopedProject, scopedProject)
+      .map(issueFromRow);
+    const issueByKey = new Map(scopedIssues.map((i) => [i.key, i]));
     const countRows = this.db
       .prepare(`SELECT r.issueKey,count(*) AS cnt
         FROM factory_runs r JOIN issues i ON i.key=r.issueKey JOIN projects p ON p.key=i.project
-        WHERE p.workspace=? AND p.archived=0
+        WHERE p.workspace=? AND p.archived=0 AND (? IS NULL OR i.project=?)
         GROUP BY r.issueKey`)
-      .all(this.space) as { issueKey: string; cnt: number }[];
+      .all(this.space, scopedProject, scopedProject) as { issueKey: string; cnt: number }[];
     const countsByIssue = new Map(countRows.map((row) => [row.issueKey, Number(row.cnt)]));
     const latestRows = this.db
       .prepare(`SELECT r.id,r.issueKey,r.stage,r.attempt,r.maxAttempts,r.status,r.provider,r.model,
@@ -1581,10 +1626,10 @@ export class Tracker {
         JOIN (
           SELECT r2.issueKey,max(r2.id) AS maxId
           FROM factory_runs r2 JOIN issues i ON i.key=r2.issueKey JOIN projects p ON p.key=i.project
-          WHERE p.workspace=? AND p.archived=0
+          WHERE p.workspace=? AND p.archived=0 AND (? IS NULL OR i.project=?)
           GROUP BY r2.issueKey
         ) latest ON latest.maxId=r.id`)
-      .all(this.space);
+      .all(this.space, scopedProject, scopedProject);
     const latestByIssue = new Map(
       latestRows.map((row) => {
         const run = factoryRunFromRow(row);
@@ -1598,7 +1643,7 @@ export class Tracker {
       const row = this.db.prepare("SELECT status FROM issues WHERE key=?").get(issue.blockedBy);
       return !row || (row.status !== "Done" && row.status !== "Canceled");
     };
-    const cards: FactoryCard[] = allIssues
+    const cards: FactoryCard[] = scopedIssues
       .filter((i) => !i.archived && !i.example && i.status !== "Canceled")
       .map((issue) => {
         const latestRun = latestByIssue.get(issue.key) ?? null;
@@ -1617,14 +1662,19 @@ export class Tracker {
         coalesce(sum(CASE WHEN r.status IN ('queued','retry_wait') THEN 1 ELSE 0 END),0) AS queuedRuns,
         coalesce(sum(CASE WHEN coalesce(r.finishedAt,r.createdAt)>=? THEN coalesce(r.costUsd,0) ELSE 0 END),0) AS spendTodayUsd
         FROM factory_runs r JOIN issues i ON i.key=r.issueKey JOIN projects p ON p.key=i.project
-        WHERE p.workspace=? AND p.archived=0`)
-      .get(todayUtcStart, this.space);
+        WHERE p.workspace=? AND p.archived=0 AND (? IS NULL OR i.project=?)`)
+      .get(todayUtcStart, this.space, scopedProject, scopedProject);
+    const projectConfig = scopedProject ? persisted.find((c) => c.project === scopedProject) : undefined;
     const runningProjectConfigs = persisted.filter((c) => c.project !== null && c.mode === "running");
-    const maxConcurrency =
-      defaultConfig.mode === "running" || runningProjectConfigs.length === 0
+    const maxConcurrency = scopedProject
+      ? (projectConfig ?? defaultConfig).maxConcurrency
+      : defaultConfig.mode === "running" || runningProjectConfigs.length === 0
         ? defaultConfig.maxConcurrency
         : runningProjectConfigs.reduce((sum, c) => sum + c.maxConcurrency, 0);
-    const shippedToday = allIssues.filter((i) => {
+    const dailyBudgetUsd = scopedProject
+      ? (projectConfig?.dailyBudgetUsd ?? defaultConfig.dailyBudgetUsd)
+      : defaultConfig.dailyBudgetUsd;
+    const shippedToday = scopedIssues.filter((i) => {
       if (i.example || i.status === "Canceled") return false;
       if (i.status !== "Done" && i.prStatus !== "Merged") return false;
       const run = latestByIssue.get(i.key);
@@ -1633,6 +1683,20 @@ export class Tracker {
         Boolean(run && run.status === "passed" && run.finishedAt && run.finishedAt >= todayUtcStart)
       );
     }).length;
+    const runs = this.db
+      .prepare(`${selectFactoryRun} AND (? IS NULL OR i.project=?) ORDER BY r.id DESC LIMIT 200`)
+      .all(this.space, scopedProject, scopedProject)
+      .map(factoryRunFromRow);
+    const crons = this.db
+      .prepare(`${selectCronJob} AND (? IS NULL OR c.project IS NULL OR c.project=?) ORDER BY c.id ASC`)
+      .all(this.space, scopedProject, scopedProject)
+      .map(cronJobFromRow);
+    const cronRuns = this.db
+      .prepare(
+        `${selectCronRun} AND (? IS NULL OR c.project IS NULL OR c.project=?) ORDER BY r.id DESC LIMIT 50`,
+      )
+      .all(this.space, scopedProject, scopedProject)
+      .map(cronRunFromRow);
     const telemetry: FactoryTelemetry = {
       activeRuns: Number(runStats?.activeRuns ?? 0),
       maxConcurrency,
@@ -1641,7 +1705,7 @@ export class Tracker {
       mergeQueue: cards.filter((c) => c.lane === "merge_queue").length,
       shippedToday,
       spendTodayUsd: Number(runStats?.spendTodayUsd ?? 0),
-      dailyBudgetUsd: defaultConfig.dailyBudgetUsd,
+      dailyBudgetUsd,
       providers: [],
       ...telemetryOverrides,
     };
@@ -1651,9 +1715,9 @@ export class Tracker {
       updatedAt: now,
       configs,
       cards,
-      runs: this.factoryRuns(undefined, 200),
-      crons: this.cronJobs(),
-      cronRuns: this.cronRuns(undefined, 50),
+      runs,
+      crons,
+      cronRuns,
       telemetry,
     };
   }
