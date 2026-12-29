@@ -223,6 +223,8 @@ async function dispatch(req: IncomingMessage, url: URL) {
         return service.reviewPlan(input);
       case "/api/promote-plan":
         return service.promotePlan(input);
+      case "/api/search":
+        return service.searchAll(input);
       case "/api/search-plans":
         return service.searchPlans(input);
       case "/api/settings": {

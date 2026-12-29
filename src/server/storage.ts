@@ -38,11 +38,11 @@ export function initialize(db: Database, encrypted = false, examples = false) {
     "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL",
   );
   const { user_version } = db.prepare("PRAGMA user_version").get() ?? {};
-  if (user_version !== 11) {
+  if (user_version !== 12) {
     db.exec("PRAGMA foreign_keys=OFF");
     transaction(db, () => {
       const current = Number(db.prepare("PRAGMA user_version").get()?.user_version);
-      if (current > 11) throw new Error("Update Kestrel before opening this database");
+      if (current > 12) throw new Error("Update Kestrel before opening this database");
       if (current === 0) {
         db.exec(`
         CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1) STRICT;
@@ -195,9 +195,59 @@ export function initialize(db: Database, encrypted = false, examples = false) {
        ALTER TABLE resolution_sessions ADD COLUMN model TEXT NOT NULL DEFAULT 'codex/gpt-5.6-luna';
        PRAGMA user_version=11;
       `);
+      if (current < 12) createSearchIndex(db);
     });
     db.exec("PRAGMA foreign_keys=ON");
   }
+}
+
+// Triggers keep the index in the same transaction as every write, whichever process makes it.
+// search_docs supplies stable rowids because VACUUM can renumber the implicit ones on issues.
+function createSearchIndex(db: Database) {
+  const issue = (row: string) =>
+    `${row}.key,${row}.title,(SELECT group_concat(value,' ') FROM json_each(${row}.labels)),${row}.description`;
+  const plan = (row: string) =>
+    `${row}.issue,${row}.title,concat_ws(' ',${row}.kind,${row}.project),concat_ws(char(10),${row}.description,${row}.criteria)`;
+  const sync = (
+    table: "issues" | "plans",
+    ref: "issue" | "plan",
+    id: string,
+    text: (row: string) => string,
+    columns: string,
+  ) => {
+    const doc = (row: string) => `(SELECT id FROM search_docs WHERE ${ref}=${row}.${id})`;
+    const values = (row: string) =>
+      columns
+        .split(",")
+        .map((column) => `${row}.${column}`)
+        .join();
+    return `
+      INSERT INTO search_docs(${ref}) SELECT ${id} FROM ${table};
+      INSERT INTO search_index(rowid,key,title,labels,body)
+        SELECT d.id,${text("t")} FROM ${table} t JOIN search_docs d ON d.${ref}=t.${id};
+      CREATE TRIGGER ${ref}_search_insert AFTER INSERT ON ${table} BEGIN
+        INSERT INTO search_docs(${ref}) VALUES(new.${id});
+        INSERT INTO search_index(rowid,key,title,labels,body) VALUES(${doc("new")},${text("new")});
+      END;
+      CREATE TRIGGER ${ref}_search_update AFTER UPDATE OF ${columns} ON ${table}
+        WHEN (${values("old")}) IS NOT (${values("new")}) BEGIN
+        UPDATE search_index SET (key,title,labels,body)=(SELECT ${text("new")}) WHERE rowid=${doc("new")};
+      END;
+      CREATE TRIGGER ${ref}_search_delete AFTER DELETE ON ${table} BEGIN
+        DELETE FROM search_index WHERE rowid=${doc("old")};
+        DELETE FROM search_docs WHERE ${ref}=old.${id};
+      END;
+    `;
+  };
+  db.exec(`
+    CREATE TABLE search_docs(id INTEGER PRIMARY KEY,issue TEXT UNIQUE,plan INTEGER UNIQUE,
+      CHECK((issue IS NULL)<>(plan IS NULL))) STRICT;
+    CREATE VIRTUAL TABLE search_index USING fts5(key,title,labels,body,
+      tokenize='unicode61 remove_diacritics 2',prefix='1 2 3');
+    ${sync("issues", "issue", "key", issue, "title,description,labels")}
+    ${sync("plans", "plan", "id", plan, "issue,title,kind,project,description,criteria")}
+    PRAGMA user_version=12;
+  `);
 }
 
 // Old desktop installers created three projects even when examples were declined.

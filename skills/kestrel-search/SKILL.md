@@ -12,7 +12,7 @@ The project list includes connection status. Creating workspaces or projects, co
 ## Read an issue or search
 
 - For a known key call `get_issue({workspace, key})`. Use `issue` for current fields, `events` for history and comments, `related` for relationships and `git` for matching refs. Check `parent` and `blockedBy` on each side to distinguish a child from a dependent. Read referenced issues as needed.
-- Use `search_issues` with `workspace` and any of `project`, `query`, `status`, `assignee`, `priority`, `label`. Filters combine. The query is a case-insensitive substring of keys, titles, descriptions or labels. The label filter is exact. Search summaries stop at 200 characters and omit comments.
+- Use `search_issues` with `workspace` and any of `project`, `query`, `status`, `assignee`, `priority`, `label`. Filters combine. The query matches whole words or word prefixes in keys, titles, descriptions or labels, ignoring case and accents, and every word must match. Results are ranked by relevance with title matches first. `match.title` and `match.excerpt` mark the matched text with `<mark>`. The label filter is exact. Search summaries stop at 200 characters and omit comments.
 - Search excludes archived issues and examples by default. `includeArchived` and `includeExamples` add those records. Filter the results for archived-only requests. For a complete list advance `offset` by the page size returned until `total` is covered (default `limit` 30, maximum 100). Report any partial coverage.
 - For multiple states, due ranges, reviewers or missing priorities, combine or filter full results locally. Open work excludes `Done` and `Canceled`. Compare `due` as a local date and exclude missing dates from overdue lists.
 

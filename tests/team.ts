@@ -10,3 +10,11 @@ export function addTeam(db: Database) {
       ('INF','team','Infrastructure','layers');
   `);
 }
+
+// Return a database to its shape before the version 12 search index.
+export const dropSearch = `
+  ${["issue", "plan"]
+    .flatMap((ref) => ["insert", "update", "delete"].map((event) => `${ref}_search_${event}`))
+    .map((name) => `DROP TRIGGER ${name};`)
+    .join(" ")}
+  DROP TABLE search_index; DROP TABLE search_docs;`;

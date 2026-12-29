@@ -11,8 +11,19 @@ import {
   Search,
   Trash2,
 } from "lucide-react";
-import { useContext, useEffect, useState } from "react";
-import { closed, icons, type Plan, type Project, type Repository, type State } from "../shared/model";
+import { Fragment, useContext, useEffect, useRef, useState } from "react";
+import {
+  closed,
+  type Issue,
+  icons,
+  matchEnd,
+  matchStart,
+  type Plan,
+  type Project,
+  type Repository,
+  type SearchMatch,
+  type State,
+} from "../shared/model";
 import { Connections } from "./connections";
 import { ChooseFolder, DiscoveredRepos, RepositoryPicker } from "./discovery";
 import { Dropdown } from "./dropdown";
@@ -444,6 +455,33 @@ export function GitActivity({
     </>
   );
 }
+function Highlighted({ text }: { text: string }) {
+  let offset = 0;
+  return text.split(matchStart).map((part, index) => {
+    const key = offset;
+    offset += part.length + 1;
+    const end = index ? part.indexOf(matchEnd) : -1;
+    if (end < 0) return part;
+    return (
+      <Fragment key={key}>
+        <mark>{part.slice(0, end)}</mark>
+        {part.slice(end + 1)}
+      </Fragment>
+    );
+  });
+}
+function MatchText({ title, match }: { title: string; match?: SearchMatch }) {
+  return (
+    <span className="match-text">
+      <span className="truncate">{match ? <Highlighted text={match.title} /> : title}</span>
+      {match?.excerpt.includes(matchStart) && (
+        <span className="match-excerpt truncate">
+          <Highlighted text={match.excerpt} />
+        </span>
+      )}
+    </span>
+  );
+}
 export function CommandMenu({
   data,
   open,
@@ -463,45 +501,72 @@ export function CommandMenu({
 }) {
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
-  const q = query.trim().toLowerCase();
-  const matches = data.issues
-    .filter((i) => [i.title, i.description, i.key, ...i.labels].join(" ").toLowerCase().includes(q))
-    .sort((a, b) => Number(a.archived) - Number(b.archived) || b.updated.localeCompare(a.updated))
-    .slice(0, 60);
+  const [found, setFound] = useState<{ query: string; matches: SearchMatch[]; error?: string }>();
+  const openWhenReady = useRef(false);
+  const text = query.trim();
+  const q = text.toLowerCase();
+  const ready = !text || found?.query === text;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new revision can change the matches
+  useEffect(() => {
+    if (!text) return;
+    let current = true;
+    api<{ matches: SearchMatch[] }>(data.workspace, "search", { query: text })
+      .then(({ matches }) => current && setFound({ query: text, matches }))
+      .catch((e) => current && setFound({ query: text, matches: [], error: errorText(e) }));
+    return () => {
+      current = false;
+    };
+  }, [text, data.workspace, data.revision]);
+  useEffect(() => {
+    if (!ready || !openWhenReady.current) return;
+    openWhenReady.current = false;
+    if (!text || !found?.error) results[active]?.run();
+  });
+  const planResult = (p: Plan, match?: SearchMatch) => ({
+    id: `plan-${p.id}`,
+    render: (
+      <>
+        <KindIcon kind={p.kind} />
+        <small>{p.kind}</small>
+        <MatchText title={p.title} match={match} />
+        <small>{p.archived ? "Archived" : p.kind === "Documentation" ? "" : p.horizon}</small>
+      </>
+    ),
+    run: () => openPlan(p),
+  });
+  const issueResult = (i: Issue, match?: SearchMatch) => ({
+    id: i.key,
+    render: (
+      <>
+        <StatusIcon value={i.status} />
+        <small>{i.key}</small>
+        <MatchText title={i.title} match={match} />
+        {i.archived && <small>Archived</small>}
+      </>
+    ),
+    run: () => open(i.key),
+  });
+  const items = text
+    ? (found?.matches ?? []).flatMap((match) => {
+        if (match.issue !== null) {
+          const issue = data.issues.find((i) => i.key === match.issue);
+          return issue ? [issueResult(issue, match)] : [];
+        }
+        const plan = data.plans.find((p) => p.id === match.plan);
+        return plan ? [planResult(plan, match)] : [];
+      })
+    : [
+        ...[...data.plans]
+          .sort((a, b) => Number(a.archived) - Number(b.archived))
+          .slice(0, 30)
+          .map((p) => planResult(p)),
+        ...[...data.issues]
+          .sort((a, b) => Number(a.archived) - Number(b.archived) || b.updated.localeCompare(a.updated))
+          .slice(0, 60)
+          .map((i) => issueResult(i)),
+      ];
   const results = [
-    ...data.plans
-      .filter((p) =>
-        [p.kind, p.title, p.description, p.criteria, p.project, p.horizon]
-          .join(" ")
-          .toLowerCase()
-          .includes(q),
-      )
-      .sort((a, b) => Number(a.archived) - Number(b.archived))
-      .slice(0, 30)
-      .map((p) => ({
-        id: `plan-${p.id}`,
-        render: (
-          <>
-            <KindIcon kind={p.kind} />
-            <small>{p.kind}</small>
-            <span className="truncate">{p.title}</span>
-            <small>{p.archived ? "Archived" : p.kind === "Documentation" ? "" : p.horizon}</small>
-          </>
-        ),
-        run: () => openPlan(p),
-      })),
-    ...matches.map((i) => ({
-      id: i.key,
-      render: (
-        <>
-          <StatusIcon value={i.status} />
-          <small>{i.key}</small>
-          <span className="truncate">{i.title}</span>
-          {i.archived && <small>Archived</small>}
-        </>
-      ),
-      run: () => open(i.key),
-    })),
+    ...items,
     ...data.projects
       .filter((p) => [p.name, p.key].join(" ").toLowerCase().includes(q))
       .map((p) => ({
@@ -547,15 +612,18 @@ export function CommandMenu({
           data-focus
           aria-label="Search issues"
           value={query}
+          maxLength={300}
           placeholder="Search plans, issues, labels and projects…"
           onChange={(e) => {
             setQuery(e.target.value);
             setActive(0);
+            openWhenReady.current = false;
           }}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
               e.preventDefault();
-              results[active]?.run();
+              if (ready) results[active]?.run();
+              else openWhenReady.current = true;
             }
             if (["ArrowDown", "ArrowUp"].includes(e.key)) {
               e.preventDefault();
@@ -568,7 +636,7 @@ export function CommandMenu({
         />
       </div>
       <div className="results">
-        {results.length === 2 && <p>No matches</p>}
+        {ready && results.length === 2 && <p>{(text && found?.error) || "No matches"}</p>}
         {results.map((r, idx) => (
           <button
             id={`match-${idx}`}

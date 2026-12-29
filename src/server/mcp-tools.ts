@@ -101,7 +101,7 @@ export function mcpServer(db: Database) {
     "search_plans",
     {
       description:
-        "Search ideas, features, tasks, bugs, research, notes and documentation by text, kind, project, horizon, assignee or needsReview. For queued drafts use assignee AI and needsReview false. Archived items are excluded by default.",
+        "Search ideas, features, tasks, bugs, research, notes and documentation by text, kind, project, horizon, assignee or needsReview. A query matches words by prefix and ranks title matches first, with matches marked in match.title and match.excerpt. For queued drafts use assignee AI and needsReview false. Archived items are excluded by default.",
       inputSchema: scope.extend(searchPlans.shape),
       annotations: read,
     },
@@ -153,7 +153,7 @@ export function mcpServer(db: Database) {
     "search_issues",
     {
       description:
-        "Search keys, titles, descriptions and labels. Examples and archived work are excluded by default.",
+        "Search keys, titles, descriptions and labels. A query matches words by prefix and ranks title matches first, with matches marked in match.title and match.excerpt. Examples and archived work are excluded by default.",
       inputSchema: scope.extend(search.shape),
       annotations: read,
     },

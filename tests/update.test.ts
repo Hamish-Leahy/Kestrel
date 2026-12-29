@@ -6,6 +6,7 @@ import { backup, DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import { openDatabase } from "../src/server/storage";
 import { authorize, prepareUpdate } from "../src/server/update";
+import { dropSearch } from "./team";
 
 function temp(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "kestrel-update-"));
@@ -38,7 +39,7 @@ test("update checks a migrated copy and preserves the original WAL data and sche
   assert.equal(await prepareUpdate(file, save), undefined);
   const db = openDatabase(file);
   db.exec(
-    "DROP TABLE plans; ALTER TABLE issues DROP COLUMN modelOverride; ALTER TABLE resolution_sessions DROP COLUMN model; PRAGMA user_version=6; UPDATE settings SET name='Preserved'",
+    `${dropSearch} DROP TABLE plans; ALTER TABLE issues DROP COLUMN modelOverride; ALTER TABLE resolution_sessions DROP COLUMN model; PRAGMA user_version=6; UPDATE settings SET name='Preserved'`,
   );
   assert.equal(await prepareUpdate(file, save), path);
   db.close();

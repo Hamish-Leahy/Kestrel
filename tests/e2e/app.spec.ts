@@ -182,6 +182,23 @@ test("narrow layout supports search and opening a result", async ({ page }) => {
   await expect(page.locator(".drawer .dropdown").first()).toBeVisible();
 });
 
+test("command menu ranks title matches first and highlights them", async ({ page, request }) => {
+  const post = (path: string, data: object) =>
+    request.post(`/api/${path}?workspace=team`, { headers: { "x-kestrel": "local" }, data });
+  await post("create-plan", { title: "Release notes", description: "Mention the zeppelin launch" });
+  await post("create", { title: "Moor the zeppelin", project: "KES" });
+  await page.goto("/#/team/home");
+  await page.keyboard.press("ControlOrMeta+k");
+  await page.getByLabel("Search issues").fill("zep");
+  const rows = page.locator(".results > button").filter({ has: page.locator("mark") });
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0)).toContainText("Moor the zeppelin");
+  await expect(rows.nth(1).locator(".match-excerpt mark")).toHaveText("zeppelin");
+  await page.screenshot({ path: test.info().outputPath("search.png") });
+  await page.getByLabel("Search issues").fill("qqqq");
+  await expect(page.locator(".results")).toContainText("No matches");
+});
+
 test("Mark reviewed previews the exact PR and keeps In review until merge confirmation", async ({
   page,
   request,

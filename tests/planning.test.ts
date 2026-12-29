@@ -6,7 +6,7 @@ import { type TestContext, test } from "node:test";
 import { openDatabase } from "../src/server/storage";
 import { Tracker } from "../src/server/tracker";
 import { createIssue, planKinds } from "../src/shared/model";
-import { addTeam } from "./team";
+import { addTeam, dropSearch } from "./team";
 
 function setup(t: TestContext) {
   const db = openDatabase(":memory:");
@@ -28,13 +28,13 @@ test("version 6 workspaces, issue history and preferences survive the planning m
   const detail = tracker.comment({ key: issue.key, body: "Prior decision" });
   const before = tracker.state();
   old.exec(
-    "DROP TABLE plans; ALTER TABLE issues DROP COLUMN modelOverride; ALTER TABLE resolution_sessions DROP COLUMN model; PRAGMA user_version=6",
+    `${dropSearch} DROP TABLE plans; ALTER TABLE issues DROP COLUMN modelOverride; ALTER TABLE resolution_sessions DROP COLUMN model; PRAGMA user_version=6`,
   );
   old.close();
   const db = openDatabase(path);
   t.after(() => db.close());
   const after = new Tracker(db, "team");
-  assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 11);
+  assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 12);
   assert.deepEqual(after.state(), before);
   assert.deepEqual(after.detail(issue.key), detail);
   const plan = after.createPlan({ title: "Offline drafts" });
@@ -181,13 +181,13 @@ test("version 7 plans retain ownership, content and links through review and ass
   });
   const manual = tracker.createPlan({ kind: "Note", title: "Capture" });
   db.exec(
-    "ALTER TABLE plans DROP COLUMN createdBy; ALTER TABLE plans DROP COLUMN reviewSource; ALTER TABLE plans DROP COLUMN assignee; ALTER TABLE issues DROP COLUMN modelOverride; ALTER TABLE resolution_sessions DROP COLUMN model; PRAGMA user_version=7",
+    `${dropSearch} ALTER TABLE plans DROP COLUMN createdBy; ALTER TABLE plans DROP COLUMN reviewSource; ALTER TABLE plans DROP COLUMN assignee; ALTER TABLE issues DROP COLUMN modelOverride; ALTER TABLE resolution_sessions DROP COLUMN model; PRAGMA user_version=7`,
   );
   db.close();
   const migrated = openDatabase(path);
   t.after(() => migrated.close());
   const after = new Tracker(migrated, "team");
-  assert.equal(migrated.prepare("PRAGMA user_version").get()?.user_version, 11);
+  assert.equal(migrated.prepare("PRAGMA user_version").get()?.user_version, 12);
   assert.deepEqual(after.plan(plan.id), linked.plan);
   assert.deepEqual(after.plan(manual.id), manual);
   assert.deepEqual(after.plan(doc.id), { ...doc, reviewSource: "Code generator" });
