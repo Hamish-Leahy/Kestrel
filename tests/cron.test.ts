@@ -750,3 +750,186 @@ test("tick recovers stale running cron_runs older than 30 minutes and isolates w
     .get(archivedJob.id)?.n;
   assert.equal(archivedCount, 0);
 });
+
+test("pr_integrate never enqueues issues whose latest factory run failed, needs_human, or was canceled at any stage", async (t) => {
+  const { db, tracker, create } = setup(t);
+  const now = new Date("2026-12-29T15:30:00.000Z");
+
+  tracker.saveFactory({ project: null, mode: "paused" });
+  tracker.saveFactory({
+    project: "KES",
+    mode: "running",
+    autonomy: "auto_merge",
+    verifyCommand: "",
+    reviewModel: null,
+  });
+
+  const cases: Array<{ stage: string; status: string }> = [
+    { stage: "verify", status: "failed" },
+    { stage: "review", status: "needs_human" },
+    { stage: "implement", status: "canceled" },
+    { stage: "deconflict", status: "failed" },
+    { stage: "integrate", status: "canceled" },
+  ];
+
+  const tracked: Array<{ key: string; latestId: number }> = [];
+  for (const [index, entry] of cases.entries()) {
+    const issue = create(`Blocked ${entry.stage} ${entry.status}`, {
+      project: "KES",
+      status: "In review",
+      assignee: "AI",
+    });
+    db.prepare(
+      "INSERT INTO resolution_sessions(key,thread,status,branch,started) VALUES(?,?,'completed',?,?)",
+    ).run(
+      issue.key,
+      `thr-${index}`,
+      `kestrel/${issue.key.toLowerCase()}-abcd000${index}`,
+      now.toISOString(),
+    );
+    const inserted = db
+      .prepare(
+        `INSERT INTO factory_runs(issueKey,stage,attempt,maxAttempts,status,createdAt,finishedAt)
+         VALUES(?,?,1,3,?,?,?)`,
+      )
+      .run(issue.key, entry.stage, entry.status, now.toISOString(), now.toISOString());
+    tracked.push({ key: issue.key, latestId: Number(inserted.lastInsertRowid) });
+  }
+
+  const scheduler = new CronScheduler(db, { now: () => now, pollReviews: async () => {} });
+  const job = tracker.createCronJob(
+    { project: "KES", name: "Integrate gate", schedule: "@every 60s", kind: "pr_integrate" },
+    now.toISOString(),
+  );
+
+  const run = await scheduler.runNow(tracker, job.id);
+  assert.equal(run.status, "ok");
+  assert.equal(run.summary, "Polled reviews; 0 integrate runs queued");
+  for (const item of tracked) {
+    assert.equal(tracker.latestFactoryRun(item.key)?.id, item.latestId);
+  }
+});
+
+test("pr_integrate enforces verify and review pre-merge gates and re-gates after deconflict", async (t) => {
+  const { db, tracker, create } = setup(t);
+  const now = new Date("2026-12-29T15:45:00.000Z");
+
+  tracker.saveFactory({ project: null, mode: "paused" });
+  tracker.saveFactory({
+    project: "KES",
+    mode: "running",
+    autonomy: "auto_merge",
+    verifyCommand: "npm test",
+    reviewModel: "claudeAgent/claude-opus-5-6",
+  });
+  tracker.saveFactory({
+    project: "WEB",
+    mode: "running",
+    autonomy: "auto_merge",
+    verifyCommand: "",
+    reviewModel: "claudeAgent/claude-opus-5-6",
+  });
+  tracker.saveFactory({
+    project: "INF",
+    mode: "running",
+    autonomy: "auto_merge",
+    verifyCommand: "",
+    reviewModel: null,
+  });
+
+  const addCompletedSession = (key: string) => {
+    db.prepare(
+      "INSERT INTO resolution_sessions(key,thread,status,branch,started) VALUES(?,'thr-gate','completed',?,?)",
+    ).run(key, `kestrel/${key.toLowerCase()}-1234abcd`, now.toISOString());
+  };
+
+  const fullGate = create("Full pipeline issue", {
+    project: "KES",
+    status: "In review",
+    assignee: "AI",
+  });
+  addCompletedSession(fullGate.key);
+
+  const reviewOnly = create("Review only issue", {
+    project: "WEB",
+    status: "In review",
+    assignee: "AI",
+  });
+  addCompletedSession(reviewOnly.key);
+
+  const directIntegrate = create("Direct integrate issue", {
+    project: "INF",
+    status: "In review",
+    assignee: "AI",
+  });
+  addCompletedSession(directIntegrate.key);
+
+  const scheduler = new CronScheduler(db, { now: () => now, pollReviews: async () => {} });
+  const job = tracker.createCronJob(
+    { name: "Workspace integrate", schedule: "@every 60s", kind: "pr_integrate" },
+    now.toISOString(),
+  );
+
+  // First sweep enqueues verify for KES, review for WEB, and integrate for INF.
+  const first = await scheduler.runNow(tracker, job.id);
+  assert.equal(first.status, "ok");
+  assert.equal(first.summary, "Polled reviews; enqueued 1 verify run, 1 review run, 1 integrate run");
+  const verifyRun = tracker.latestFactoryRun(fullGate.key);
+  const webReviewRun = tracker.latestFactoryRun(reviewOnly.key);
+  const infIntegrateRun = tracker.latestFactoryRun(directIntegrate.key);
+  assert.equal(verifyRun?.stage, "verify");
+  assert.equal(verifyRun?.status, "queued");
+  assert.equal(webReviewRun?.stage, "review");
+  assert.equal(webReviewRun?.status, "queued");
+  assert.equal(infIntegrateRun?.stage, "integrate");
+  assert.equal(infIntegrateRun?.status, "queued");
+
+  // Once KES verify passes and WEB review passes, KES advances to review and WEB advances to integrate.
+  assert.ok(verifyRun);
+  assert.ok(webReviewRun);
+  tracker.updateFactoryRun(verifyRun.id, { status: "passed", finishedAt: now.toISOString() });
+  tracker.updateFactoryRun(webReviewRun.id, { status: "passed", finishedAt: now.toISOString() });
+
+  const second = await scheduler.runNow(tracker, job.id);
+  assert.equal(second.summary, "Polled reviews; enqueued 1 review run, 1 integrate run");
+  const kesReviewRun = tracker.latestFactoryRun(fullGate.key);
+  assert.equal(kesReviewRun?.stage, "review");
+  assert.equal(tracker.latestFactoryRun(reviewOnly.key)?.stage, "integrate");
+
+  // Once KES review passes, KES finally enqueues integrate.
+  assert.ok(kesReviewRun);
+  tracker.updateFactoryRun(kesReviewRun.id, { status: "passed", finishedAt: now.toISOString() });
+  const third = await scheduler.runNow(tracker, job.id);
+  assert.equal(third.summary, "Polled reviews; enqueued 1 integrate run");
+  const kesIntegrateRun = tracker.latestFactoryRun(fullGate.key);
+  assert.equal(kesIntegrateRun?.stage, "integrate");
+
+  // A subsequent passed deconflict invalidates earlier verify and review passes.
+  assert.ok(kesIntegrateRun);
+  tracker.updateFactoryRun(kesIntegrateRun.id, { status: "passed", finishedAt: now.toISOString() });
+  db.prepare(
+    `INSERT INTO factory_runs(issueKey,stage,attempt,maxAttempts,status,createdAt,finishedAt)
+     VALUES(?,'deconflict',1,3,'passed',?,?)`,
+  ).run(fullGate.key, now.toISOString(), now.toISOString());
+
+  const afterDeconflict = await scheduler.runNow(tracker, job.id);
+  assert.equal(afterDeconflict.summary, "Polled reviews; enqueued 1 verify run");
+  const verifyAfterDeconflict = tracker.latestFactoryRun(fullGate.key);
+  assert.equal(verifyAfterDeconflict?.stage, "verify");
+
+  assert.ok(verifyAfterDeconflict);
+  tracker.updateFactoryRun(verifyAfterDeconflict.id, {
+    status: "passed",
+    finishedAt: now.toISOString(),
+  });
+  const reviewAfterDeconflict = await scheduler.runNow(tracker, job.id);
+  assert.equal(reviewAfterDeconflict.summary, "Polled reviews; enqueued 1 review run");
+  const reviewRun2 = tracker.latestFactoryRun(fullGate.key);
+  assert.equal(reviewRun2?.stage, "review");
+
+  assert.ok(reviewRun2);
+  tracker.updateFactoryRun(reviewRun2.id, { status: "passed", finishedAt: now.toISOString() });
+  const integrateAfterDeconflict = await scheduler.runNow(tracker, job.id);
+  assert.equal(integrateAfterDeconflict.summary, "Polled reviews; enqueued 1 integrate run");
+  assert.equal(tracker.latestFactoryRun(fullGate.key)?.stage, "integrate");
+});

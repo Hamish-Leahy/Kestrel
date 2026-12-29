@@ -23,6 +23,7 @@ interface PendingFlush {
 const DEFAULT_DEBOUNCE_MS = 150;
 const DEFAULT_HEARTBEAT_MS = 25000;
 const DEFAULT_MAX_CLIENTS = 32;
+const MAX_BACKPRESSURE_BYTES = 1024 * 1024;
 const HEARTBEAT_FRAME = ": ping\n\n";
 const SSE_HEADERS = {
   "Content-Type": "text/event-stream; charset=utf-8",
@@ -203,6 +204,10 @@ export class FactoryEventHub {
   private writeFrame(client: Client, frame: string): void {
     if (!isWritable(client.res)) {
       this.dropClient(client, false);
+      return;
+    }
+    if (client.res.writableLength > MAX_BACKPRESSURE_BYTES) {
+      this.dropClient(client, true);
       return;
     }
     try {

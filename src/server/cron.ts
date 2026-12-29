@@ -54,6 +54,10 @@ interface HandlerOutcome {
 interface LatestRunSummary {
   stage: FactoryStage;
   status: FactoryRunStatus;
+  maxCodeId: number;
+  maxPassedVerifyId: number;
+  maxPreReviewId: number;
+  maxPassedReviewId: number;
 }
 
 const selectDueCronJobs = `SELECT c.id,c.workspace,c.project,c.name,c.schedule,c.kind,c.prompt,c.modelOverride,
@@ -127,24 +131,56 @@ function activeFactoryRunKeys(tracker: Tracker): Set<string> {
 function latestFactoryRuns(tracker: Tracker): Map<string, LatestRunSummary> {
   const rows = tracker.db
     .prepare(
-      `SELECT r.issueKey, r.stage, r.status
+      `SELECT r.issueKey, r.stage, r.status,
+         agg.maxCodeId, agg.maxPassedVerifyId, agg.maxPreReviewId, agg.maxPassedReviewId
        FROM factory_runs r
        JOIN (
-         SELECT r2.issueKey, max(r2.id) AS maxId
+         SELECT r2.issueKey,
+           max(r2.id) AS maxId,
+           coalesce(max(CASE WHEN r2.stage IN ('implement','deconflict') THEN r2.id END), 0) AS maxCodeId,
+           coalesce(max(CASE WHEN r2.stage='verify' AND r2.status='passed' THEN r2.id END), 0) AS maxPassedVerifyId,
+           coalesce(max(CASE WHEN r2.stage IN ('implement','deconflict','verify') THEN r2.id END), 0) AS maxPreReviewId,
+           coalesce(max(CASE WHEN r2.stage='review' AND r2.status='passed' THEN r2.id END), 0) AS maxPassedReviewId
          FROM factory_runs r2
          JOIN issues i ON i.key=r2.issueKey
          JOIN projects p ON p.key=i.project
          WHERE p.workspace=? AND p.archived=0
          GROUP BY r2.issueKey
-       ) latest ON latest.maxId=r.id`,
+       ) agg ON agg.maxId=r.id`,
     )
-    .all(tracker.space) as { issueKey: string; stage: FactoryStage; status: FactoryRunStatus }[];
+    .all(tracker.space) as {
+    issueKey: string;
+    stage: FactoryStage;
+    status: FactoryRunStatus;
+    maxCodeId: number;
+    maxPassedVerifyId: number;
+    maxPreReviewId: number;
+    maxPassedReviewId: number;
+  }[];
   return new Map(
     rows.map((row) => [
       String(row.issueKey),
-      { stage: row.stage, status: row.status } satisfies LatestRunSummary,
+      {
+        stage: row.stage,
+        status: row.status,
+        maxCodeId: Number(row.maxCodeId),
+        maxPassedVerifyId: Number(row.maxPassedVerifyId),
+        maxPreReviewId: Number(row.maxPreReviewId),
+        maxPassedReviewId: Number(row.maxPassedReviewId),
+      } satisfies LatestRunSummary,
     ]),
   );
+}
+
+function nextIntegrateStage(
+  config: FactoryConfig,
+  latest: LatestRunSummary | undefined,
+): "verify" | "review" | "integrate" {
+  const hasPassedVerify = latest !== undefined && latest.maxPassedVerifyId > latest.maxCodeId;
+  if (config.verifyCommand.trim() && !hasPassedVerify) return "verify";
+  const hasPassedReview = latest !== undefined && latest.maxPassedReviewId > latest.maxPreReviewId;
+  if (config.reviewModel && !hasPassedReview) return "review";
+  return "integrate";
 }
 
 function isIssueBlocked(tracker: Tracker, issue: Issue, byKey: ReadonlyMap<string, Issue>): boolean {
@@ -474,8 +510,7 @@ export class CronScheduler {
         const latest = latestRuns.get(issue.key);
         if (
           latest &&
-          latest.stage === "integrate" &&
-          (latest.status === "failed" || latest.status === "needs_human")
+          (latest.status === "failed" || latest.status === "needs_human" || latest.status === "canceled")
         ) {
           return false;
         }
@@ -496,12 +531,29 @@ export class CronScheduler {
       return { status: "ok", summary: "Polled reviews; 0 integrate runs queued" };
     }
 
-    const runs = tracker.enqueueFactoryRuns({
-      keys: eligible.map((issue) => issue.key),
-      stage: "integrate",
-    });
-    const noun = runs.length === 1 ? "run" : "runs";
-    return { status: "ok", summary: `Polled reviews; enqueued ${runs.length} integrate ${noun}` };
+    const byStage: Record<"verify" | "review" | "integrate", string[]> = {
+      verify: [],
+      review: [],
+      integrate: [],
+    };
+    for (const issue of eligible) {
+      const config = eligibleConfigs.get(issue.project);
+      if (!config) continue;
+      byStage[nextIntegrateStage(config, latestRuns.get(issue.key))].push(issue.key);
+    }
+
+    const summaryParts: string[] = [];
+    for (const stage of ["verify", "review", "integrate"] as const) {
+      const keys = byStage[stage];
+      if (!keys.length) continue;
+      const runs = tracker.enqueueFactoryRuns({ keys, stage });
+      const noun = runs.length === 1 ? "run" : "runs";
+      summaryParts.push(`${runs.length} ${stage} ${noun}`);
+    }
+    if (!summaryParts.length) {
+      return { status: "ok", summary: "Polled reviews; 0 integrate runs queued" };
+    }
+    return { status: "ok", summary: `Polled reviews; enqueued ${summaryParts.join(", ")}` };
   }
 
   private async runAgentJob(tracker: Tracker, job: CronJob, now: Date): Promise<HandlerOutcome> {

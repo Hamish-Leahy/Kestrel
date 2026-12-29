@@ -204,6 +204,7 @@ class MockResponse extends EventEmitter {
   destroyed = false;
   writableEnded = false;
   writableFinished = false;
+  writableLength = 0;
   statusCode = 0;
   headers: Record<string, string> = {};
   chunks: string[] = [];
@@ -503,4 +504,45 @@ test("returned unsubscribe and response error events detach listeners and stop w
   assert.equal(reads, 0);
   assert.equal(manual.chunks.length, 1);
   assert.equal(errored.chunks.length, 1);
+});
+
+test("drops stalled clients whose writableLength exceeds 1 MB while keeping healthy clients", async (t) => {
+  const hub = new FactoryEventHub({ debounceMs: 20, heartbeatMs: 60000 });
+  t.after(() => hub.close());
+
+  const stalled = new MockResponse();
+  const atCap = new MockResponse();
+  const healthy = new MockResponse();
+
+  hub.subscribe("personal", stalled as unknown as ServerResponse, makeSnapshot("personal", 1));
+  hub.subscribe("personal", atCap as unknown as ServerResponse, makeSnapshot("personal", 1));
+  hub.subscribe("personal", healthy as unknown as ServerResponse, makeSnapshot("personal", 1));
+  assert.equal(hub.clientCount("personal"), 3);
+
+  stalled.writableLength = 1024 * 1024 + 1;
+  atCap.writableLength = 1024 * 1024;
+  healthy.writableLength = 0;
+
+  hub.notify("personal", (ws) => makeSnapshot(ws, 2));
+  await sleep(50);
+
+  assert.equal(hub.clientCount("personal"), 2);
+  assert.equal(stalled.writableEnded, true);
+  assert.equal(stalled.chunks.length, 1);
+  assert.equal(stalled.listenerCount("close"), 0);
+  assert.equal(stalled.listenerCount("error"), 0);
+  assert.equal(atCap.writableEnded, false);
+  assert.equal(atCap.chunks.length, 2);
+  assert.equal(healthy.writableEnded, false);
+  assert.equal(healthy.chunks.length, 2);
+
+  // Also drops stalled clients on heartbeat frames without buffering pings.
+  const hbHub = new FactoryEventHub({ debounceMs: 50, heartbeatMs: 25 });
+  t.after(() => hbHub.close());
+  const stalledHb = new MockResponse();
+  hbHub.subscribe("personal", stalledHb as unknown as ServerResponse, makeSnapshot("personal", 1));
+  stalledHb.writableLength = 1024 * 1024 + 1;
+  await waitUntil(() => hbHub.clientCount("personal") === 0, 500);
+  assert.equal(stalledHb.writableEnded, true);
+  assert.equal(stalledHb.chunks.length, 1);
 });

@@ -15,6 +15,7 @@ import { type TestContext, test } from "node:test";
 import { openDatabase } from "../src/server/storage";
 import { Problem, Tracker } from "../src/server/tracker";
 import { pruneFactoryWorktrees } from "../src/server/worktree-gc";
+import { removeWorktree, worktrees } from "../src/server/worktrees";
 import { createIssue, type Status } from "../src/shared/model";
 import { addTeam } from "./team";
 
@@ -376,4 +377,119 @@ test("rejects invalid GC options at the boundary", async (t) => {
   await assert.rejects(pruneFactoryWorktrees(tracker, { maxRemovals: 1.5 }), Problem);
   await assert.rejects(pruneFactoryWorktrees(tracker, { now: Number.POSITIVE_INFINITY }), Problem);
   await assert.rejects(pruneFactoryWorktrees(tracker, { project: "NOPE" }), Problem);
+});
+
+test("matches factory_runs by worktreePath in worktrees.inUse and worktree-gc until closed and idle", async (t) => {
+  const { db, tracker, repo, addWorktree } = setup(t);
+  const kes = repo("KES");
+
+  const issue = tracker.create(
+    createIssue.parse({
+      project: "KES",
+      title: "Path-linked run",
+      status: "In progress",
+      assignee: "AI",
+    }),
+  );
+  const branch = `kestrel/${issue.key.toLowerCase()}-c0ffee01`;
+  const wtPath = addWorktree(kes.git, "wt-path-only", branch);
+  const nowIso = new Date().toISOString();
+
+  // Linked strictly by worktreePath (branch is NULL, no resolution_sessions entry).
+  db.prepare(
+    `INSERT INTO factory_runs(issueKey,stage,attempt,maxAttempts,status,branch,worktreePath,createdAt)
+     VALUES(?,'implement',1,3,'running',NULL,?,?)`,
+  ).run(issue.key, wtPath, nowIso);
+
+  const inspectedActive = (await worktrees(tracker, "KES")).find((tree) => tree.path === wtPath);
+  assert.ok(inspectedActive);
+  assert.equal(inspectedActive.protection, "Active factory run");
+  await assert.rejects(removeWorktree(tracker, inspectedActive), Problem);
+
+  const future = Date.now() + 10 * 60 * 1000;
+  const whileRunning = await pruneFactoryWorktrees(tracker, { project: "KES", now: future });
+  assert.equal(whileRunning.removed.length, 0);
+  assert.equal(whileRunning.skipped[0]?.reason, "Active factory run");
+  assert.equal(existsSync(wtPath), true);
+
+  // Once the factory run finishes while the issue is still open, linkedIssues protects it by path.
+  db.prepare("UPDATE factory_runs SET status='passed',finishedAt=? WHERE issueKey=?").run(
+    nowIso,
+    issue.key,
+  );
+  const whileOpen = await pruneFactoryWorktrees(tracker, { project: "KES", now: future });
+  assert.equal(whileOpen.removed.length, 0);
+  assert.equal(whileOpen.skipped[0]?.reason, `Linked issue ${issue.key} is In progress`);
+  assert.equal(existsSync(wtPath), true);
+
+  // Once the issue is Done and idle, the path-linked worktree is reclaimed.
+  db.prepare("UPDATE issues SET status='Done' WHERE key=?").run(issue.key);
+  const afterDone = await pruneFactoryWorktrees(tracker, { project: "KES", now: future });
+  assert.equal(afterDone.removed.length, 1);
+  assert.equal(afterDone.removed[0]?.path, wtPath);
+  assert.equal(existsSync(wtPath), false);
+});
+
+test("uses injected now clock for active review and factory run lease checks", async (t) => {
+  const { db, tracker, repo, linkSession } = setup(t);
+  const kes = repo("KES");
+
+  const reviewTree = linkSession("KES", "Done", "aa000001", { git: kes.git, name: "wt-review-lease" });
+  const factoryTree = linkSession("KES", "Done", "aa000002", { git: kes.git, name: "wt-factory-lease" });
+  const wallNow = Date.now();
+  const nowIso = new Date(wallNow).toISOString();
+
+  // Leases are still in the future relative to Date.now() (+2m), but expired relative to futureNow (+10m).
+  const activeRelativeToWall = wallNow + 2 * 60 * 1000;
+  const futureNow = wallNow + 10 * 60 * 1000;
+
+  db.prepare(
+    `INSERT INTO pull_requests(key,repo,branch,sha,status,message,lease)
+     VALUES(?,'org/repo',?,'0000000000000000000000000000000000000000','Needs attention','Paused',?)`,
+  ).run(reviewTree.issue.key, reviewTree.branch, activeRelativeToWall);
+  db.prepare(
+    `INSERT INTO factory_runs(issueKey,stage,attempt,maxAttempts,status,branch,worktreePath,leaseUntil,createdAt)
+     VALUES(?,'verify',1,3,'passed',?,?,?,?)`,
+  ).run(factoryTree.issue.key, factoryTree.branch, factoryTree.path, activeRelativeToWall, nowIso);
+
+  // At a timestamp before the leases expire, both are skipped for active leases.
+  const beforeExpiry = await pruneFactoryWorktrees(tracker, {
+    project: "KES",
+    now: activeRelativeToWall - 10_000,
+  });
+  const byBranchBefore = new Map(beforeExpiry.skipped.map((item) => [item.branch, item.reason]));
+  assert.equal(beforeExpiry.removed.length, 0);
+  assert.equal(byBranchBefore.get(reviewTree.branch), "Review in progress");
+  assert.equal(byBranchBefore.get(factoryTree.branch), "Active factory run");
+
+  // Also verify injected past timestamps catch leases that expired relative to Date.now() but not now.
+  const pastLease = wallNow - 5 * 60 * 1000;
+  const pastNow = wallNow - 10 * 60 * 1000;
+  db.prepare("UPDATE pull_requests SET lease=? WHERE key=?").run(pastLease, reviewTree.issue.key);
+  db.prepare("UPDATE factory_runs SET leaseUntil=? WHERE issueKey=?").run(
+    pastLease,
+    factoryTree.issue.key,
+  );
+  const atPastClock = await pruneFactoryWorktrees(tracker, { project: "KES", now: pastNow });
+  const byBranchPast = new Map(atPastClock.skipped.map((item) => [item.branch, item.reason]));
+  assert.equal(atPastClock.removed.length, 0);
+  assert.equal(byBranchPast.get(reviewTree.branch), "Review in progress");
+  assert.equal(byBranchPast.get(factoryTree.branch), "Active factory run");
+
+  // Restore future-wall leases and verify futureNow (> activeRelativeToWall) prunes both.
+  db.prepare("UPDATE pull_requests SET lease=? WHERE key=?").run(
+    activeRelativeToWall,
+    reviewTree.issue.key,
+  );
+  db.prepare("UPDATE factory_runs SET leaseUntil=? WHERE issueKey=?").run(
+    activeRelativeToWall,
+    factoryTree.issue.key,
+  );
+  const afterExpiry = await pruneFactoryWorktrees(tracker, { project: "KES", now: futureNow });
+  assert.deepEqual(
+    afterExpiry.removed.map((item) => item.branch).sort(),
+    [reviewTree.branch, factoryTree.branch].sort(),
+  );
+  assert.equal(existsSync(reviewTree.path), false);
+  assert.equal(existsSync(factoryTree.path), false);
 });

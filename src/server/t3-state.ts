@@ -15,6 +15,7 @@ export interface BulkThreadSnapshot {
 export interface BulkThreadPollResult {
   source: "sqlite" | "missing" | "unavailable";
   threads: Map<string, BulkThreadSnapshot>;
+  deletedThreadIds?: Set<string>;
 }
 
 const CREDIT_LIMIT_RE =
@@ -30,9 +31,10 @@ export function normalizeT3Status(
 ): { status: string; reason: string | null } {
   const trimmed = raw.trim();
   const normalized = trimmed.toLowerCase();
-  const details = errorText?.trim() ?? "";
+  const ignoreError = ACTIVE_STATUSES.has(normalized) || normalized === "completed";
+  const details = ignoreError ? "" : (errorText?.trim() ?? "");
   const reason = details ? details.slice(0, 350) : null;
-  if (!ACTIVE_STATUSES.has(normalized)) {
+  if (!ignoreError) {
     if (CREDIT_LIMIT_RE.test(details)) {
       return { status: "Out of credits", reason: reason ?? "T3 reported a usage or credit limit." };
     }
@@ -44,7 +46,7 @@ export function normalizeT3Status(
   if (pendingRequestCount > 0 || normalized === "waiting") {
     return { status: "Waiting for input", reason };
   }
-  if (normalized === "failed" || (reason && normalized !== "running")) {
+  if (normalized === "failed" || reason) {
     return { status: "Failed", reason };
   }
   return { status: trimmed || "unknown", reason: null };
@@ -102,10 +104,14 @@ function nonNegativeInt(value: unknown): number | null {
 function parsePayload(raw: unknown): Record<string, unknown> {
   if (raw === null || raw === undefined || raw === "") return {};
   if (typeof raw !== "string") return {};
-  const parsed: unknown = JSON.parse(raw);
-  return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-    ? (parsed as Record<string, unknown>)
-    : {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
 }
 
 function extractError(value: unknown): string | null {
@@ -354,6 +360,7 @@ function readFromDatabase(db: DatabaseSync, uniqueIds: string[]): BulkThreadPoll
   }
   const selected = [
     "thread_id",
+    "deleted_at",
     "status",
     "branch",
     "pending_request_count",
@@ -365,21 +372,27 @@ function readFromDatabase(db: DatabaseSync, uniqueIds: string[]): BulkThreadPoll
     "active_provider_thread_id",
     "payload_json",
   ].filter((col) => threadCols.has(col));
-  const deletedFilter = threadCols.has("deleted_at") ? " AND deleted_at IS NULL" : "";
   const threadRows = db
     .prepare(
-      `SELECT ${selected.join(", ")} FROM orchestration_v2_projection_threads WHERE thread_id IN (SELECT value FROM json_each(?))${deletedFilter}`,
+      `SELECT ${selected.join(", ")} FROM orchestration_v2_projection_threads WHERE thread_id IN (SELECT value FROM json_each(?))`,
     )
     .all(JSON.stringify(uniqueIds)) as Record<string, unknown>[];
 
   const baseByThreadId = new Map<string, ExtractedFields>();
+  const deletedThreadIds = new Set<string>();
   for (const row of threadRows) {
     const threadId = nonEmptyString(row.thread_id);
     if (!threadId) continue;
     const fields = extractRowFields(row);
-    if (!fields.deleted) baseByThreadId.set(threadId, fields);
+    if (fields.deleted) {
+      deletedThreadIds.add(threadId);
+    } else {
+      baseByThreadId.set(threadId, fields);
+    }
   }
-  if (baseByThreadId.size === 0) return { source: "sqlite", threads: new Map() };
+  if (baseByThreadId.size === 0) {
+    return { source: "sqlite", threads: new Map(), deletedThreadIds };
+  }
 
   const matchedIdsJson = JSON.stringify([...baseByThreadId.keys()]);
   const runsByThread = readLatestRuns(db, matchedIdsJson);
@@ -429,20 +442,23 @@ function readFromDatabase(db: DatabaseSync, uniqueIds: string[]): BulkThreadPoll
       error: normalized.reason,
     });
   }
-  return { source: "sqlite", threads };
+  return { source: "sqlite", threads, deletedThreadIds };
 }
 
 export async function readT3ThreadStates(
   threadIds: readonly string[],
   t3UserdataDir = defaultT3UserdataDir(),
 ): Promise<BulkThreadPollResult> {
-  if (threadIds.length === 0) return { source: "sqlite", threads: new Map() };
+  if (threadIds.length === 0) {
+    return { source: "sqlite", threads: new Map(), deletedThreadIds: new Set() };
+  }
   const uniqueIds = [...new Set(threadIds)];
   const dbPath = join(t3UserdataDir, "statev2.sqlite");
   try {
     await stat(dbPath);
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
+      db.exec("PRAGMA busy_timeout=1500");
       return readFromDatabase(db, uniqueIds);
     } finally {
       db.close();

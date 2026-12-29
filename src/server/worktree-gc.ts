@@ -37,7 +37,7 @@ interface LinkedIssue {
   archived: number;
 }
 
-function linkedIssues(tracker: Tracker, branch: string): LinkedIssue[] {
+function linkedIssues(tracker: Tracker, tree: Worktree): LinkedIssue[] {
   return tracker.db
     .prepare(
       `SELECT DISTINCT i.key, i.project, i.status, i.archived
@@ -45,31 +45,32 @@ function linkedIssues(tracker: Tracker, branch: string): LinkedIssue[] {
        WHERE i.key IN (
          SELECT key FROM resolution_sessions WHERE branch = ?
          UNION
-         SELECT issueKey FROM factory_runs WHERE branch = ?
+         SELECT issueKey FROM factory_runs WHERE branch = ? OR worktreePath = ?
        )`,
     )
-    .all(branch, branch) as unknown as LinkedIssue[];
+    .all(tree.branch, tree.branch, tree.path) as unknown as LinkedIssue[];
 }
 
-function hasActiveFactoryRun(tracker: Tracker, branch: string): boolean {
+function hasActiveFactoryRun(tracker: Tracker, tree: Worktree, now: number): boolean {
   return Boolean(
     tracker.db
       .prepare(
         `SELECT 1 FROM factory_runs
-         WHERE branch = ? AND (status IN ('queued', 'leased', 'running', 'retry_wait') OR leaseUntil > ?)`,
+         WHERE (branch = ? OR worktreePath = ?)
+           AND (status IN ('queued', 'leased', 'running', 'retry_wait') OR leaseUntil > ?)`,
       )
-      .get(branch, Date.now()),
+      .get(tree.branch, tree.path, now),
   );
 }
 
-function hasActiveReview(tracker: Tracker, branch: string): boolean {
+function hasActiveReview(tracker: Tracker, branch: string, now: number): boolean {
   return Boolean(
     tracker.db
       .prepare(
         `SELECT 1 FROM pull_requests
          WHERE branch = ? AND (status IN ('Publishing', 'Waiting', 'Resolving') OR lease > ?)`,
       )
-      .get(branch, Date.now()),
+      .get(branch, now),
   );
 }
 
@@ -140,7 +141,7 @@ export async function pruneFactoryWorktrees(
   for (const project of projects) {
     let trees: Worktree[];
     try {
-      trees = await worktrees(tracker, project.key);
+      trees = await worktrees(tracker, project.key, now);
     } catch (error) {
       report.errors.push(`${project.key}: ${errorMessage(error)}`);
       continue;
@@ -159,9 +160,9 @@ export async function pruneFactoryWorktrees(
 
       const reason = skipReason(
         tree,
-        linkedIssues(tracker, tree.branch),
-        hasActiveReview(tracker, tree.branch),
-        hasActiveFactoryRun(tracker, tree.branch),
+        linkedIssues(tracker, tree),
+        hasActiveReview(tracker, tree.branch, now),
+        hasActiveFactoryRun(tracker, tree, now),
         cutoff,
         report.removed.length >= maxRemovals,
       );
@@ -172,13 +173,17 @@ export async function pruneFactoryWorktrees(
 
       if (!dryRun) {
         try {
-          await removeWorktree(tracker, {
-            project: tree.project,
-            path: tree.path,
-            head: tree.head,
-            branch: tree.branch,
-            identity: tree.identity,
-          });
+          await removeWorktree(
+            tracker,
+            {
+              project: tree.project,
+              path: tree.path,
+              head: tree.head,
+              branch: tree.branch,
+              identity: tree.identity,
+            },
+            now,
+          );
         } catch (error) {
           report.errors.push(`${tree.project} ${tree.branch}: ${errorMessage(error)}`);
           continue;

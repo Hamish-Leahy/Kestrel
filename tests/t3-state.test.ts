@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
+import { Worker } from "node:worker_threads";
 import { normalizeT3Status, readT3ThreadStates } from "../src/server/t3-state";
 
 function makeTempDir(t: TestContext): string {
@@ -166,7 +167,10 @@ test("reads 120 requested non-deleted threads in one call and excludes deleted a
   for (let i = 0; i < 15; i++) {
     assert.equal(result.threads.has(`deleted-${i}`), false);
     assert.equal(result.threads.has(`unrequested-${i}`), false);
+    assert.equal(result.deletedThreadIds?.has(`deleted-${i}`), true);
+    assert.equal(result.deletedThreadIds?.has(`unrequested-${i}`), false);
   }
+  assert.equal(result.deletedThreadIds?.size, 15);
 });
 
 test("handles column-based without deleted_at and payload_json-based projection tables", async (t) => {
@@ -480,18 +484,20 @@ test("normalizeT3Status classifies every terminal, limit, waiting, stopped, and 
     status: "Out of credits",
     reason: "insufficient_quota",
   });
-  assert.deepEqual(normalizeT3Status("completed", 0, "You ran out of credits"), {
-    status: "Out of credits",
-    reason: "You ran out of credits",
-  });
-  assert.deepEqual(normalizeT3Status("running", 0, "Rate limit exceeded"), {
-    status: "running",
-    reason: null,
-  });
-  assert.deepEqual(normalizeT3Status("running", 0, "Out of credits"), {
-    status: "running",
-    reason: null,
-  });
+  for (const activeOrCompleted of ["running", "starting", "queued", "preparing", "completed"]) {
+    assert.deepEqual(normalizeT3Status(activeOrCompleted, 0, "Rate limit exceeded"), {
+      status: activeOrCompleted,
+      reason: null,
+    });
+    assert.deepEqual(normalizeT3Status(activeOrCompleted, 0, "You ran out of credits"), {
+      status: activeOrCompleted,
+      reason: null,
+    });
+    assert.deepEqual(normalizeT3Status(activeOrCompleted, 0, "Unexpected provider crash"), {
+      status: activeOrCompleted,
+      reason: null,
+    });
+  }
   assert.deepEqual(normalizeT3Status("waiting", 0, null), {
     status: "Waiting for input",
     reason: null,
@@ -515,7 +521,7 @@ test("normalizeT3Status classifies every terminal, limit, waiting, stopped, and 
     status: "Failed",
     reason: "e".repeat(350),
   });
-  assert.deepEqual(normalizeT3Status("completed", 0, "Unexpected provider crash"), {
+  assert.deepEqual(normalizeT3Status("idle", 0, "Unexpected provider crash"), {
     status: "Failed",
     reason: "Unexpected provider crash",
   });
@@ -547,19 +553,103 @@ test("returns missing when statev2.sqlite does not exist and unavailable on corr
   const noTable = await readT3ThreadStates(["t1"], emptyDbDir);
   assert.equal(noTable.source, "unavailable");
   assert.equal(noTable.threads.size, 0);
+});
 
-  const badJsonDir = makeTempDir(t);
-  const badJsonDb = new DatabaseSync(join(badJsonDir, "statev2.sqlite"));
-  badJsonDb.exec(
-    "CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY, payload_json TEXT)",
+test("tolerates malformed payload_json rows without aborting polling for healthy threads", async (t) => {
+  const dir = makeTempDir(t);
+  const db = new DatabaseSync(join(dir, "statev2.sqlite"));
+  db.exec(`
+    CREATE TABLE orchestration_v2_projection_threads (
+      thread_id TEXT PRIMARY KEY,
+      status TEXT,
+      branch TEXT,
+      last_error TEXT,
+      deleted_at TEXT,
+      payload_json TEXT
+    );
+  `);
+  const insert = db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?)");
+  insert.run("corrupt-1", null, null, null, null, "{broken json");
+  insert.run(
+    "healthy-1",
+    "running",
+    "kestrel/kes-1",
+    "stale error from retry",
+    null,
+    JSON.stringify({ pendingRequestCount: 0 }),
   );
-  badJsonDb
-    .prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?)")
-    .run("t1", "{broken json");
-  badJsonDb.close();
-  const badJson = await readT3ThreadStates(["t1"], badJsonDir);
-  assert.equal(badJson.source, "unavailable");
-  assert.equal(badJson.threads.size, 0);
+  insert.run("completed-stale", "completed", "kestrel/kes-2", "Rate limit exceeded", null, "{}");
+  insert.run("deleted-corrupt", "running", null, null, "2026-12-29T10:00:00.000Z", "{also broken");
+  db.close();
+
+  const result = await readT3ThreadStates(
+    ["corrupt-1", "healthy-1", "completed-stale", "deleted-corrupt", "missing-id"],
+    dir,
+  );
+  assert.equal(result.source, "sqlite");
+  assert.equal(result.threads.size, 3);
+  assert.equal(result.threads.get("corrupt-1")?.status, "unknown");
+  assert.deepEqual(result.threads.get("healthy-1"), {
+    threadId: "healthy-1",
+    status: "running",
+    branch: "kestrel/kes-1",
+    pendingRequestCount: 0,
+    updatedAt: null,
+    error: null,
+  });
+  assert.deepEqual(result.threads.get("completed-stale"), {
+    threadId: "completed-stale",
+    status: "completed",
+    branch: "kestrel/kes-2",
+    pendingRequestCount: 0,
+    updatedAt: null,
+    error: null,
+  });
+  assert.equal(result.threads.has("deleted-corrupt"), false);
+  assert.deepEqual([...(result.deletedThreadIds ?? [])], ["deleted-corrupt"]);
+
+  // Polling only deleted threads still reports them in deletedThreadIds while keeping threads empty.
+  const onlyDeleted = await readT3ThreadStates(["deleted-corrupt"], dir);
+  assert.equal(onlyDeleted.source, "sqlite");
+  assert.equal(onlyDeleted.threads.size, 0);
+  assert.deepEqual([...(onlyDeleted.deletedThreadIds ?? [])], ["deleted-corrupt"]);
+});
+
+test("waits through a transient concurrent SQLite write lock via busy_timeout", async (t) => {
+  const dir = makeTempDir(t);
+  const dbPath = join(dir, "statev2.sqlite");
+  const db = new DatabaseSync(dbPath);
+  db.exec("CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY, status TEXT)");
+  db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?)").run("busy-1", "running");
+  db.close();
+
+  const worker = new Worker(
+    `
+      const { parentPort, workerData } = require("node:worker_threads");
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(workerData.dbPath);
+      db.exec("BEGIN EXCLUSIVE");
+      db.prepare("UPDATE orchestration_v2_projection_threads SET status='completed' WHERE thread_id='busy-1'").run();
+      parentPort.postMessage("locked");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+      db.exec("COMMIT");
+      db.close();
+      parentPort.postMessage("done");
+    `,
+    { eval: true, workerData: { dbPath } },
+  );
+  t.after(() => worker.terminate());
+
+  await new Promise<void>((resolve, reject) => {
+    worker.once("message", (msg) => {
+      if (msg === "locked") resolve();
+    });
+    worker.once("error", reject);
+  });
+
+  const result = await readT3ThreadStates(["busy-1"], dir);
+  assert.equal(result.source, "sqlite");
+  assert.equal(result.threads.get("busy-1")?.status, "completed");
 });
 
 test("defaults t3UserdataDir to T3CODE_HOME/userdata", async (t) => {
