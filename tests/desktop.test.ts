@@ -15,7 +15,7 @@ import { installClient } from "../src/server/clients";
 import { Tracker } from "../src/server/tracker";
 import { openVault } from "../src/server/vault";
 import { createIssue } from "../src/shared/model";
-import { dropSearch } from "./team";
+import { dropFactory, dropSearch } from "./team";
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "kestrel desktop "));
@@ -127,7 +127,7 @@ test("desktop upgrades remove only unused starter projects and preserve project 
         );
       }
       db.exec(
-        `${dropSearch} ALTER TABLE issues DROP COLUMN modelOverride; ALTER TABLE resolution_sessions DROP COLUMN model; PRAGMA user_version=9;`,
+        `${dropFactory} ${dropSearch} ALTER TABLE issues DROP COLUMN modelOverride; ALTER TABLE resolution_sessions DROP COLUMN model; PRAGMA user_version=9;`,
       );
     } finally {
       db.close();
@@ -135,7 +135,7 @@ test("desktop upgrades remove only unused starter projects and preserve project 
     const updated = openVault(file, password, false);
     try {
       const personal = new Tracker(updated, "personal");
-      assert.equal(updated.prepare("PRAGMA user_version").get()?.user_version, 12);
+      assert.equal(updated.prepare("PRAGMA user_version").get()?.user_version, 13);
       assert.deepEqual(updated.prepare("PRAGMA foreign_key_check").all(), []);
       assert.equal(personal.projects()[0].name, "Personal");
       const previous = new Tracker(updated, "hld");

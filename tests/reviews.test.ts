@@ -11,7 +11,7 @@ import { openDatabase } from "../src/server/storage";
 import { refreshSession, resolveConflicts, reviewReport, session } from "../src/server/t3";
 import { Tracker } from "../src/server/tracker";
 import { approval, createIssue, deconflict } from "../src/shared/model";
-import { addTeam, dropSearch } from "./team";
+import { addTeam, dropFactory, dropSearch } from "./team";
 
 function setup(t: TestContext) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "kestrel-review-")));
@@ -607,7 +607,7 @@ test("upgrading a version 5 tracker preserves the existing PR, review and T3 ses
   ).run(key, "example/project", branch, "e".repeat(40));
   const before = tracker.get(key);
   db.exec(
-    `${dropSearch} DROP TABLE plans; ALTER TABLE pull_requests DROP COLUMN resolvingKey; ALTER TABLE issues DROP COLUMN modelOverride; ALTER TABLE resolution_sessions DROP COLUMN model; PRAGMA user_version=5`,
+    `${dropFactory} ${dropSearch} DROP TABLE plans; ALTER TABLE pull_requests DROP COLUMN resolvingKey; ALTER TABLE issues DROP COLUMN modelOverride; ALTER TABLE resolution_sessions DROP COLUMN model; PRAGMA user_version=5`,
   );
   const migrated = openDatabase(join(root, "..", "db.sqlite"));
   try {
@@ -615,7 +615,7 @@ test("upgrading a version 5 tracker preserves the existing PR, review and T3 ses
     assert.deepEqual(restored.get(key), before);
     assert.equal(restored.get(key).version, version);
     assert.equal(session(restored, key)?.branch, branch);
-    assert.equal(migrated.prepare("PRAGMA user_version").get()?.user_version, 12);
+    assert.equal(migrated.prepare("PRAGMA user_version").get()?.user_version, 13);
     assert.deepEqual(migrated.prepare("PRAGMA foreign_key_check").all(), []);
   } finally {
     migrated.close();

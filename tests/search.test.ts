@@ -7,7 +7,7 @@ import { type Database, openDatabase, transaction } from "../src/server/storage"
 import { Tracker } from "../src/server/tracker";
 import { openVault } from "../src/server/vault";
 import { createIssue, matchEnd, matchStart, search } from "../src/shared/model";
-import { addTeam, dropSearch } from "./team";
+import { addTeam, dropFactory, dropSearch } from "./team";
 
 function helpers(db: Database) {
   const tracker = new Tracker(db, "team");
@@ -139,12 +139,12 @@ test("a version 11 database builds its index on open, plain and encrypted", (t) 
     const plan = before.tracker.createPlan({ title: "Existing plan", criteria: "Ship it" });
     old.prepare("DELETE FROM events WHERE key=?").run(gone.key);
     old.prepare("DELETE FROM issues WHERE key=?").run(gone.key);
-    old.exec(`${dropSearch} PRAGMA user_version=11`);
+    old.exec(`${dropFactory} ${dropSearch} PRAGMA user_version=11`);
     old.close();
 
     const db = open(path);
     const after = helpers(db);
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 12);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 13);
     assert.deepEqual(after.all("docs"), [issue.key]);
     assert.deepEqual(after.all("ship"), [plan.id]);
     // Encrypted backups use VACUUM INTO, which may renumber the implicit issue rowids.

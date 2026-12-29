@@ -14,12 +14,12 @@ Goal: add an autonomous software factory system and Kanban view inside Kestrel s
 
 ## Wave 1: Schema v13, shared contracts, and Tracker CRUD (blocking foundation)
 
-- [ ] `src/shared/model.ts`: add Zod schemas and TypeScript types for `factories`, `factory_runs`, `cron_jobs`, `cron_runs`, `FactorySnapshot`, `ProviderHealth`, `ThreadSnapshot`, and pure `factoryLaneFor(issue, latestRun)` lane selector.
-- [ ] `src/server/storage.ts`: transactional migration from `user_version` 12 to 13 creating `factories`, `factory_runs`, `cron_jobs`, and `cron_runs` with indexes and strict checks.
-- [ ] `src/server/tracker.ts`: add `Tracker` methods for factory configs, enqueueing and updating runs with leases, cron job CRUD, idempotent `cron_runs` recording, and `factorySnapshot()`.
-- [ ] `tests/team.ts` and existing migration tests (`tests/desktop.test.ts`, `tests/search.test.ts`, `tests/update.test.ts`, `tests/reviews.test.ts`, `tests/planning.test.ts`): add `dropFactory` helper and update expected `user_version` to 13.
-- [ ] `tests/factory-storage.test.ts`: verify v12 to v13 migration on existing data, foreign keys, optimistic version/lease guards, and `factoryLaneFor` transitions.
-- [ ] Gate: `npm run check && npm test` passes and Wave 1 is committed.
+- [x] `src/shared/model.ts`: add Zod schemas and TypeScript types for `factories`, `factory_runs`, `cron_jobs`, `cron_runs`, `FactorySnapshot`, `ProviderHealth`, `ThreadSnapshot`, and pure `factoryLaneFor(issue, latestRun)` lane selector.
+- [x] `src/server/storage.ts`: transactional migration from `user_version` 12 to 13 creating `factories`, `factory_runs`, `cron_jobs`, and `cron_runs` with indexes and strict checks.
+- [x] `src/server/tracker.ts`: add `Tracker` methods for factory configs, enqueueing and updating runs with leases, cron job CRUD, idempotent `cron_runs` recording, and `factorySnapshot()`.
+- [x] `tests/team.ts` and existing migration tests (`tests/desktop.test.ts`, `tests/search.test.ts`, `tests/update.test.ts`, `tests/reviews.test.ts`, `tests/planning.test.ts`): add `dropFactory` helper and update expected `user_version` to 13.
+- [x] `tests/factory-storage.test.ts`: verify v12 to v13 migration on existing data, foreign keys, optimistic version/lease guards, and `factoryLaneFor` transitions.
+- [x] Gate: `npm run check && npm test` passes and Wave 1 is committed.
 
 ## Wave 2A: Bulk T3 state reader, local cron scheduler, and worktree GC
 

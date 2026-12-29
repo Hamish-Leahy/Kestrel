@@ -169,7 +169,7 @@ export const providers = [
 export const models = providers.flatMap((p) =>
   p.models.map((model) => ({ value: `${p.id}/${model}`, label: `${p.name} · ${model}` })),
 );
-const modelSelection = z
+export const modelSelection = z
   .string()
   .refine((value) => models.some((m) => m.value === value), "Choose a supported provider and model");
 export function modelLabel(value: string) {
@@ -519,4 +519,262 @@ export interface ChangeSet {
   base: string;
   target: string;
   files: FileDiff[];
+}
+
+export const factoryModes = ["running", "draining", "paused"] as const;
+export const factoryMode = z.enum(factoryModes);
+export type FactoryMode = z.infer<typeof factoryMode>;
+
+export const factoryAutonomies = ["supervised", "auto_pr", "auto_merge"] as const;
+export const factoryAutonomy = z.enum(factoryAutonomies);
+export type FactoryAutonomy = z.infer<typeof factoryAutonomy>;
+
+export const factoryStages = ["implement", "verify", "review", "integrate", "deconflict"] as const;
+export const factoryStage = z.enum(factoryStages);
+export type FactoryStage = z.infer<typeof factoryStage>;
+
+export const factoryRunStatuses = [
+  "queued",
+  "leased",
+  "running",
+  "passed",
+  "failed",
+  "retry_wait",
+  "needs_human",
+  "canceled",
+] as const;
+export const factoryRunStatus = z.enum(factoryRunStatuses);
+export type FactoryRunStatus = z.infer<typeof factoryRunStatus>;
+
+export const activeRunStatuses: readonly FactoryRunStatus[] = [
+  "queued",
+  "leased",
+  "running",
+  "retry_wait",
+];
+export const runningRunStatuses: readonly FactoryRunStatus[] = ["leased", "running"];
+
+export const factoryLanes = [
+  "queue",
+  "implementing",
+  "verifying",
+  "needs_human",
+  "merge_queue",
+  "shipped",
+] as const;
+export const factoryLane = z.enum(factoryLanes);
+export type FactoryLane = z.infer<typeof factoryLane>;
+
+export const cronKinds = [
+  "dispatch_sweep",
+  "repo_audit",
+  "pr_integrate",
+  "worktree_gc",
+  "custom_agent",
+] as const;
+export const cronKind = z.enum(cronKinds);
+export type CronKind = z.infer<typeof cronKind>;
+
+export const cronRunStatuses = ["running", "ok", "failed", "skipped"] as const;
+export const cronRunStatus = z.enum(cronRunStatuses);
+export type CronRunStatus = z.infer<typeof cronRunStatus>;
+
+export const factoryConfigInput = z.strictObject({
+  project: projectKey.nullable().default(null),
+  mode: factoryMode.default("paused"),
+  autonomy: factoryAutonomy.default("supervised"),
+  maxConcurrency: z.number().int().min(1).max(64).default(4),
+  providerPool: z.array(modelSelection).min(1).max(16).default(["codex/gpt-6.3-astra"]),
+  verifyCommand: z.string().trim().max(500).default(""),
+  reviewModel: modelSelection.nullable().default(null),
+  maxAttempts: z.number().int().min(1).max(10).default(3),
+  dailyBudgetUsd: z.number().positive().max(10000).nullable().default(null),
+  allowImportedAutoMerge: z.boolean().default(false),
+});
+export interface FactoryConfig extends z.infer<typeof factoryConfigInput> {
+  id: string;
+  workspace: Workspace;
+  updated: string;
+}
+
+export const factoryModeInput = z.strictObject({
+  project: projectKey.nullable().optional(),
+  mode: factoryMode,
+});
+
+export interface FactoryRun {
+  id: number;
+  issueKey: string;
+  stage: FactoryStage;
+  attempt: number;
+  maxAttempts: number;
+  status: FactoryRunStatus;
+  provider: string | null;
+  model: string | null;
+  threadId: string | null;
+  branch: string | null;
+  worktreePath: string | null;
+  baseSha: string | null;
+  headSha: string | null;
+  treeSha: string | null;
+  leaseUntil: number;
+  nextRetryAt: string | null;
+  costUsd: number | null;
+  summary: string | null;
+  error: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export const factoryEnqueueInput = z.strictObject({
+  keys: z.array(issueKey).min(1).max(200),
+  stage: factoryStage.default("implement"),
+  modelOverride: modelSelection.nullable().optional(),
+});
+
+export const factoryRunActionInput = z.discriminatedUnion("action", [
+  z.strictObject({ action: z.literal("dispatch_now"), key: issueKey }),
+  z.strictObject({ action: z.literal("retry"), key: issueKey }),
+  z.strictObject({ action: z.literal("cancel"), key: issueKey }),
+  z.strictObject({ action: z.literal("promote_merge"), key: issueKey }),
+  z.strictObject({ action: z.literal("move_lane"), key: issueKey, lane: factoryLane }),
+]);
+export type FactoryRunAction = z.infer<typeof factoryRunActionInput>;
+
+export const cronJobInput = z.strictObject({
+  project: projectKey.nullable().default(null),
+  name: z.string().trim().min(1).max(80),
+  schedule: z.string().trim().min(1).max(120),
+  kind: cronKind,
+  prompt: z.string().trim().max(8000).default(""),
+  modelOverride: modelSelection.nullable().default(null),
+  enabled: z.boolean().default(true),
+});
+
+export const cronJobUpdate = z.strictObject({
+  id: z.number().int().positive(),
+  project: projectKey.nullable().optional(),
+  name: z.string().trim().min(1).max(80).optional(),
+  schedule: z.string().trim().min(1).max(120).optional(),
+  kind: cronKind.optional(),
+  prompt: z.string().trim().max(8000).optional(),
+  modelOverride: modelSelection.nullable().optional(),
+  enabled: z.boolean().optional(),
+});
+
+export interface CronJob extends z.infer<typeof cronJobInput> {
+  id: number;
+  workspace: Workspace;
+  nextRunAt: string;
+  lastRunAt: string | null;
+  lastStatus: CronRunStatus | null;
+  lastError: string | null;
+  updated: string;
+}
+
+export interface CronRun {
+  id: number;
+  jobId: number;
+  scheduledFor: string;
+  status: CronRunStatus;
+  summary: string;
+  startedAt: string;
+  finishedAt: string | null;
+}
+
+export interface ProviderHealth {
+  provider: string;
+  activeRuns: number;
+  cooldownUntil: string | null;
+  usedPercent: number | null;
+  resetsAt: string | null;
+  status: "healthy" | "cooldown" | "exhausted";
+}
+
+export interface ThreadSnapshot {
+  threadId: string;
+  status: string;
+  branch: string | null;
+  pendingRequestCount: number;
+  updatedAt: string | null;
+}
+
+export interface FactoryCard {
+  issue: Issue;
+  lane: FactoryLane;
+  latestRun: FactoryRun | null;
+  runsCount: number;
+  blocked: boolean;
+}
+
+export interface FactoryTelemetry {
+  activeRuns: number;
+  maxConcurrency: number;
+  queuedRuns: number;
+  needsHuman: number;
+  mergeQueue: number;
+  shippedToday: number;
+  spendTodayUsd: number;
+  dailyBudgetUsd: number | null;
+  providers: ProviderHealth[];
+}
+
+export interface FactorySnapshot {
+  workspace: Workspace;
+  revision: number;
+  updatedAt: string;
+  configs: FactoryConfig[];
+  cards: FactoryCard[];
+  runs: FactoryRun[];
+  crons: CronJob[];
+  cronRuns: CronRun[];
+  telemetry: FactoryTelemetry;
+}
+
+export function factoryLaneFor(
+  issue: Issue,
+  latestRun: FactoryRun | null,
+  blocked = false,
+): FactoryLane {
+  if (issue.status === "Done" || issue.prStatus === "Merged") return "shipped";
+  if (
+    latestRun?.status === "needs_human" ||
+    issue.sessionStatus === "Waiting for input" ||
+    issue.prStatus === "Needs attention"
+  )
+    return "needs_human";
+  if (
+    issue.prStatus === "Publishing" ||
+    issue.prStatus === "Waiting" ||
+    issue.prStatus === "Resolving" ||
+    (latestRun &&
+      (latestRun.stage === "integrate" || latestRun.stage === "deconflict") &&
+      activeRunStatuses.includes(latestRun.status))
+  )
+    return "merge_queue";
+  if (
+    latestRun &&
+    (latestRun.stage === "verify" || latestRun.stage === "review") &&
+    activeRunStatuses.includes(latestRun.status)
+  )
+    return "verifying";
+  if (
+    latestRun &&
+    latestRun.stage === "implement" &&
+    (latestRun.status === "leased" ||
+      latestRun.status === "running" ||
+      latestRun.status === "retry_wait")
+  )
+    return "implementing";
+  if (issue.status === "In review") return "needs_human";
+  if (
+    issue.status === "In progress" &&
+    issue.sessionStatus &&
+    ["running", "starting", "preparing", "queued"].includes(issue.sessionStatus)
+  )
+    return "implementing";
+  if (latestRun?.status === "failed") return "needs_human";
+  if (blocked && issue.status !== "Backlog" && issue.status !== "Todo") return "needs_human";
+  return "queue";
 }
