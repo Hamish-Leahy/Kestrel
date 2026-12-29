@@ -21,6 +21,8 @@ Call `create_issue` once per ticket with top-level `workspace`, `project`, `titl
 {"workspace":"studio","project":"APP","title":"Keep filters when reopening the board","priority":"High","labels":["Bug"],"description":"Reopen a filtered board. The same filters should still be selected."}
 ```
 
+To file up to 25 independent tickets at once, call `create_issues` with `workspace` and `items`, a list of the same ticket fields. It writes all or nothing and returns `keys` in the order sent. An item cannot use another item's key from the same call, so create parents and prerequisites first.
+
 - MCP defaults to `Todo`, priority `None` and `Unassigned`. For backlog requests set `status` to `Backlog`. Priorities are `Urgent`, `High`, `Medium`, `Low` and `None`.
 - Use `assignee` values `Me`, `Unassigned` or `AI`. Use `AI` with `Todo` only for approved AI queue work. A `reviewer` is a local name for AI work. Assigning through MCP does not launch T3.
 - Use a local calendar date (`YYYY-MM-DD`) for `due` and up to eight distinct `labels` of at most 32 characters each.

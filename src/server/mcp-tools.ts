@@ -4,6 +4,7 @@ import {
   branchName,
   comment,
   createIssue,
+  createIssues,
   createPlan,
   defaultWorkspace,
   issueKey,
@@ -199,6 +200,20 @@ export function mcpServer(db: Database) {
       annotations: write,
     },
     ({ workspace, ...args }) => run(() => ({ issue: writable(workspace).create(args) })),
+  );
+  server.registerTool(
+    "create_issues",
+    {
+      description:
+        "Create 1–25 issues in one transaction. Every item is checked before any is written, so one invalid item creates nothing. Returns keys and issues in the order sent. Items cannot link to keys from the same call.",
+      inputSchema: scope.extend(createIssues.shape),
+      annotations: write,
+    },
+    ({ workspace, items }) =>
+      run(() => {
+        const issues = writable(workspace).createMany(items);
+        return { keys: issues.map((issue) => issue.key), issues };
+      }),
   );
   server.registerTool(
     "update_issue",
