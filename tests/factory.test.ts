@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { FactoryEngine, type FactoryEngineDeps } from "../src/server/factory";
+import type { Snapshot } from "../src/server/review-git";
 import { openDatabase } from "../src/server/storage";
 import type { BulkThreadPollResult, BulkThreadSnapshot } from "../src/server/t3-state";
 import { Problem, Tracker } from "../src/server/tracker";
@@ -128,6 +130,7 @@ test("bounded concurrency drains 50 issues in priority order without exceeding c
   const threads = new Map<string, { issueKey: string; branch: string; ticksLeft: number }>();
 
   const engine = new FactoryEngine(db, {
+    syncStages: true,
     now: () => clock,
     launchImplement: async (_tracker, run) => {
       const threadId = `thr-${++seq}`;
@@ -244,6 +247,7 @@ test("verify failure spawns retry with exact failure tail, passes on retry, and 
   const integratedIssues: string[] = [];
 
   const engine = new FactoryEngine(db, {
+    syncStages: true,
     now: () => clock,
     launchImplement: async (_tracker, run, _selection, retryFeedback) => {
       const list = feedbackByIssue.get(run.issueKey) ?? [];
@@ -338,6 +342,7 @@ test("provider rate-limit puts primary in cooldown and next tick fails over to f
   const threadStatuses = new Map<string, { status: string; error: string | null; branch: string }>();
 
   const engine = new FactoryEngine(db, {
+    syncStages: true,
     now: () => clock,
     launchImplement: async (_tracker, run, selection) => {
       selections.push(selection);
@@ -420,10 +425,13 @@ test("serialized per-repo merge queue runs at most 1 integrate per project while
 
   const kesIssues = Array.from({ length: 5 }, (_, i) => create(`KES task ${i + 1}`, { project: "KES" }));
   const webIssues = Array.from({ length: 3 }, (_, i) => create(`WEB task ${i + 1}`, { project: "WEB" }));
-  tracker.enqueueFactoryRuns({
+  const queuedVerifyRuns = tracker.enqueueFactoryRuns({
     keys: [...kesIssues.map((i) => i.key), ...webIssues.map((i) => i.key)],
     stage: "verify",
   });
+  for (const r of queuedVerifyRuns) {
+    tracker.updateFactoryRun(r.id, { worktreePath: `/tmp/wt/${r.issueKey}` });
+  }
 
   const inFlightByProject = new Map<string, number>();
   const peakByProject = new Map<string, number>();
@@ -431,6 +439,7 @@ test("serialized per-repo merge queue runs at most 1 integrate per project while
   let peakTotalInFlight = 0;
 
   const engine = new FactoryEngine(db, {
+    syncStages: true,
     runVerify: async () => okVerify(),
     integratePr: async (trk, run) => {
       const project = trk.get(run.issueKey).project;
@@ -475,13 +484,27 @@ test("integrate waiting polls after 30s and dirty spawns deconflict then re-veri
 
   const waitIssue = create("Waits for CI");
   const dirtyIssue = create("Needs deconflict");
-  tracker.enqueueFactoryRuns({ keys: [waitIssue.key], stage: "integrate" });
+  const [waitVerify] = tracker.enqueueFactoryRuns({ keys: [waitIssue.key], stage: "verify" });
+  tracker.updateFactoryRun(waitVerify.id, {
+    status: "passed",
+    worktreePath: `/tmp/wt/${waitIssue.key}`,
+    finishedAt: new Date().toISOString(),
+  });
+  const [waitRun] = tracker.enqueueFactoryRuns({ keys: [waitIssue.key], stage: "integrate" });
+  tracker.updateFactoryRun(waitRun.id, { worktreePath: `/tmp/wt/${waitIssue.key}` });
   tracker.enqueueFactoryRuns({ keys: [dirtyIssue.key], stage: "integrate" });
 
   // Place dirtyIssue in WEB so both integrate on the same tick.
   const webDirty = create("Web dirty", { project: "WEB" });
   tracker.cancelActiveRuns(dirtyIssue.key);
-  tracker.enqueueFactoryRuns({ keys: [webDirty.key], stage: "integrate" });
+  const [webVerify] = tracker.enqueueFactoryRuns({ keys: [webDirty.key], stage: "verify" });
+  tracker.updateFactoryRun(webVerify.id, {
+    status: "passed",
+    worktreePath: `/tmp/wt/${webDirty.key}`,
+    finishedAt: new Date().toISOString(),
+  });
+  const [webIntegrate] = tracker.enqueueFactoryRuns({ keys: [webDirty.key], stage: "integrate" });
+  tracker.updateFactoryRun(webIntegrate.id, { worktreePath: `/tmp/wt/${webDirty.key}` });
 
   let clock = Date.now();
   let waitAttempts = 0;
@@ -491,6 +514,7 @@ test("integrate waiting polls after 30s and dirty spawns deconflict then re-veri
   const deconflictThreads = new Map<string, string>();
 
   const engine = new FactoryEngine(db, {
+    syncStages: true,
     now: () => clock,
     integratePr: async (_tracker, run) => {
       if (run.issueKey === waitIssue.key) {
@@ -580,6 +604,7 @@ test("imported issue security guard blocks auto-merge until allowImportedAutoMer
   const doneThreads = new Map<string, string>();
 
   const engine = new FactoryEngine(db, {
+    syncStages: true,
     launchImplement: async (_tracker, run) => {
       const threadId = `thr-${++seq}`;
       const branch = `kestrel/${run.issueKey.toLowerCase()}-99999999`;
@@ -679,6 +704,7 @@ test("draining finishes active runs without starting new queued runs, budget gua
   let holdVerify = false;
 
   const engine = new FactoryEngine(db, {
+    syncStages: true,
     now: () => clock,
     readUsageLimits: async (ws) => {
       usageReadsByWorkspace.set(ws, (usageReadsByWorkspace.get(ws) ?? 0) + 1);
@@ -793,7 +819,8 @@ test("draining finishes active runs without starting new queued runs, budget gua
   ).run(sessionIssue.key, new Date(clock).toISOString());
 
   holdVerify = true;
-  tracker.enqueueFactoryRuns({ keys: [verifyIssue.key], stage: "verify" });
+  const [verifyRun] = tracker.enqueueFactoryRuns({ keys: [verifyIssue.key], stage: "verify" });
+  tracker.updateFactoryRun(verifyRun.id, { worktreePath: `/tmp/wt/${verifyIssue.key}` });
   const inFlightTick = engine.tick();
   await verifyStarted;
 
@@ -845,6 +872,7 @@ test("review stage, expired lease recovery, blocked issues, single-flight tick, 
   const threads = new Map<string, string>();
 
   const deps: FactoryEngineDeps = {
+    syncStages: true,
     now: () => clock,
     runDueCrons: async () => {
       cronCalls++;
@@ -1020,6 +1048,7 @@ test("reconciles Waiting for input, Out of credits, Failed retries, usage limit 
   };
 
   const engine = new FactoryEngine(db, {
+    syncStages: true,
     now: () => clock,
     readUsageLimits: async () => ({ spendTodayUsd: 0, limits: usageLimits }),
     launchImplement: async (_tracker, run, selection) => {
@@ -1220,6 +1249,7 @@ test("200-issue simulated soak test drains cleanly across 3 projects with rate l
   };
 
   const engine = new FactoryEngine(db, {
+    syncStages: true,
     now: () => clock,
     readUsageLimits: async (): Promise<{ spendTodayUsd: number; limits: UsageLimit[] }> => ({
       spendTodayUsd: 4.25,
@@ -1384,4 +1414,1009 @@ test("200-issue simulated soak test drains cleanly across 3 projects with rate l
   assert.ok(rateLimitEvents > 0, "Soak test exercised rate-limit failover");
   assert.ok(verifyRetryEvents > 0, "Soak test exercised verify retries");
   assert.ok(deconflictEvents > 0, "Soak test exercised dirty -> deconflict flow");
+});
+
+test("autonomy and pre-merge gates block supervised, unverified, and unreviewed integration", async (t) => {
+  const { db, tracker, create } = setupDb(t);
+
+  // 1. Supervised mode escalates direct integrate & promote_merge to needs_human (never merges).
+  tracker.saveFactory({
+    project: "KES",
+    mode: "running",
+    autonomy: "supervised",
+    maxConcurrency: 4,
+    providerPool: ["codex/gpt-6.3-astra"],
+    verifyCommand: "",
+  });
+
+  const supervisedIssue = create("Supervised issue", { project: "KES" });
+  tracker.enqueueFactoryRuns({ keys: [supervisedIssue.key], stage: "integrate" });
+
+  let integrateCalls = 0;
+  const engine = new FactoryEngine(db, {
+    syncStages: true,
+    integratePr: async () => {
+      integrateCalls++;
+      return { status: "merged", message: "Merged" };
+    },
+  });
+
+  await engine.tick();
+  assert.equal(integrateCalls, 0);
+  assert.equal(tracker.get(supervisedIssue.key).status, "In review");
+  assert.equal(tracker.latestFactoryRun(supervisedIssue.key)?.status, "needs_human");
+  assert.match(
+    tracker.latestFactoryRun(supervisedIssue.key)?.error ?? "",
+    /Supervised mode requires human review/,
+  );
+
+  // Even defaultIntegratePr refuses supervised mode without calling Reviews.
+  const defaultEngine = new FactoryEngine(db, { syncStages: true });
+  const supervisedDirect = create("Supervised default integrate", { project: "KES" });
+  tracker.enqueueFactoryRuns({ keys: [supervisedDirect.key], stage: "integrate" });
+  await defaultEngine.tick();
+  assert.equal(tracker.get(supervisedDirect.key).status, "In review");
+  assert.equal(tracker.latestFactoryRun(supervisedDirect.key)?.status, "needs_human");
+
+  // auto_pr never merges a Waiting PR via defaultIntegratePr; it pauses merge and awaits human merge.
+  tracker.saveFactory({
+    project: "KES",
+    mode: "running",
+    autonomy: "auto_pr",
+    maxConcurrency: 4,
+    providerPool: ["codex/gpt-6.3-astra"],
+    verifyCommand: "",
+  });
+  const autoPrWaiting = create("Auto PR waiting", {
+    project: "KES",
+    status: "In review",
+    assignee: "AI",
+  });
+  db.prepare(
+    "INSERT INTO pull_requests(key,repo,branch,sha,number,status,message,lease) VALUES(?,'acme/repo','kestrel/kes-50-12345678',?,50,'Waiting','Waiting for checks',0)",
+  ).run(autoPrWaiting.key, "d".repeat(40));
+  tracker.enqueueFactoryRuns({ keys: [autoPrWaiting.key], stage: "integrate" });
+  await defaultEngine.tick();
+  assert.equal(tracker.get(autoPrWaiting.key).status, "In review");
+  assert.equal(tracker.get(autoPrWaiting.key).prStatus, "Needs attention");
+  assert.equal(tracker.latestFactoryRun(autoPrWaiting.key)?.status, "needs_human");
+  assert.match(tracker.latestFactoryRun(autoPrWaiting.key)?.error ?? "", /awaiting human merge/i);
+
+  // 2. Unverified integration routes back to queued verify when verifyCommand is configured.
+  tracker.saveFactory({
+    project: "WEB",
+    mode: "running",
+    autonomy: "auto_merge",
+    maxConcurrency: 4,
+    providerPool: ["codex/gpt-6.3-astra"],
+    verifyCommand: "npm test",
+  });
+  const unverified = create("Unverified issue", { project: "WEB" });
+  const [unverifiedIntegrate] = tracker.enqueueFactoryRuns({
+    keys: [unverified.key],
+    stage: "integrate",
+  });
+  tracker.updateFactoryRun(unverifiedIntegrate.id, { worktreePath: `/tmp/wt/${unverified.key}` });
+
+  let verifyCalls = 0;
+  const verifyEngine = new FactoryEngine(db, {
+    syncStages: true,
+    runVerify: async () => {
+      verifyCalls++;
+      return okVerify("green");
+    },
+    integratePr: async () => {
+      integrateCalls++;
+      return { status: "merged", message: "Merged after verify" };
+    },
+  });
+
+  // Tick 1: executeIntegrateRuns blocks unverified integrate and routes to queued verify.
+  await verifyEngine.tick();
+  assert.equal(integrateCalls, 0);
+  assert.equal(verifyCalls, 0);
+  assert.equal(tracker.latestFactoryRun(unverified.key)?.stage, "verify");
+  assert.equal(tracker.latestFactoryRun(unverified.key)?.status, "queued");
+
+  // Tick 2: verify runs & passes -> integrate runs & merges!
+  await verifyEngine.tick();
+  assert.equal(verifyCalls, 1);
+  assert.equal(integrateCalls, 1);
+  assert.equal(tracker.get(unverified.key).status, "Done");
+
+  // 3. Unreviewed integration routes back to queued review when reviewModel is configured.
+  tracker.saveFactory({
+    project: "INF",
+    mode: "running",
+    autonomy: "auto_merge",
+    maxConcurrency: 4,
+    providerPool: ["codex/gpt-6.3-astra", "claudeAgent/claude-opus-5-6"],
+    verifyCommand: "",
+    reviewModel: "claudeAgent/claude-opus-5-6",
+  });
+  const unreviewed = create("Unreviewed issue", { project: "INF" });
+  tracker.enqueueFactoryRuns({ keys: [unreviewed.key], stage: "integrate" });
+
+  let reviewCalls = 0;
+  let infIntegrateCalls = 0;
+  const reviewEngine = new FactoryEngine(db, {
+    syncStages: true,
+    launchReview: async () => {
+      reviewCalls++;
+      return { ok: true, summary: "Reviewed cleanly" };
+    },
+    integratePr: async () => {
+      infIntegrateCalls++;
+      return { status: "merged", message: "Merged after review" };
+    },
+  });
+
+  // Tick 1: blocks unreviewed integrate and queues review.
+  await reviewEngine.tick();
+  assert.equal(infIntegrateCalls, 0);
+  assert.equal(reviewCalls, 0);
+  assert.equal(tracker.latestFactoryRun(unreviewed.key)?.stage, "review");
+  assert.equal(tracker.latestFactoryRun(unreviewed.key)?.status, "queued");
+
+  // Tick 2: review passes -> integrate merges!
+  await reviewEngine.tick();
+  assert.equal(reviewCalls, 1);
+  assert.equal(infIntegrateCalls, 1);
+  assert.equal(tracker.get(unreviewed.key).status, "Done");
+});
+
+test("post-deconflict routes through reviewModel and supervised gates instead of bypassing to integrate", async (t) => {
+  const { db, tracker, create } = setupDb(t);
+
+  // KES: auto_merge + reviewModel (no verifyCommand) -> deconflict must route through review!
+  tracker.saveFactory({
+    project: "KES",
+    mode: "running",
+    autonomy: "auto_merge",
+    maxConcurrency: 4,
+    providerPool: ["codex/gpt-6.3-astra", "claudeAgent/claude-opus-5-6"],
+    verifyCommand: "",
+    reviewModel: "claudeAgent/claude-opus-5-6",
+  });
+  // WEB: supervised (no verifyCommand, no reviewModel) -> deconflict must stop in In review!
+  tracker.saveFactory({
+    project: "WEB",
+    mode: "running",
+    autonomy: "supervised",
+    maxConcurrency: 4,
+    providerPool: ["codex/gpt-6.3-astra"],
+    verifyCommand: "",
+  });
+
+  const reviewDeconflict = create("Deconflict needs review", { project: "KES" });
+  const supervisedDeconflict = create("Deconflict needs human", { project: "WEB" });
+  tracker.enqueueFactoryRuns({ keys: [reviewDeconflict.key], stage: "deconflict" });
+  tracker.enqueueFactoryRuns({ keys: [supervisedDeconflict.key], stage: "deconflict" });
+
+  let seq = 0;
+  let reviewCalls = 0;
+  const integratedKeys: string[] = [];
+  const threads = new Map<string, string>();
+
+  const engine = new FactoryEngine(db, {
+    syncStages: true,
+    deconflictPr: async (_tracker, run) => {
+      const threadId = `dec-${++seq}`;
+      const branch = `kestrel/${run.issueKey.toLowerCase()}-12345678`;
+      threads.set(threadId, branch);
+      return { threadId, branch };
+    },
+    pollThreads: async (ids) => {
+      const map = new Map<string, BulkThreadSnapshot>();
+      for (const id of ids) {
+        const branch = threads.get(id);
+        if (!branch) continue;
+        map.set(id, {
+          threadId: id,
+          status: "completed",
+          branch,
+          pendingRequestCount: 0,
+          updatedAt: new Date().toISOString(),
+          error: null,
+        });
+      }
+      return { source: "sqlite", threads: map };
+    },
+    launchReview: async () => {
+      reviewCalls++;
+      return { ok: true, summary: "Post-deconflict review ok" };
+    },
+    integratePr: async (_tracker, run) => {
+      integratedKeys.push(run.issueKey);
+      return { status: "merged", message: "Merged" };
+    },
+  });
+
+  // Tick 1: dispatches both deconflict runs.
+  await engine.tick();
+  // Tick 2: both deconflicts complete -> KES runs review then integrates; WEB stops in In review!
+  await engine.tick();
+
+  assert.equal(reviewCalls, 1, "post-deconflict must run reviewModel when configured");
+  assert.deepEqual(integratedKeys, [reviewDeconflict.key]);
+  assert.equal(tracker.get(reviewDeconflict.key).status, "Done");
+  assert.equal(tracker.get(supervisedDeconflict.key).status, "In review");
+  assert.equal(tracker.latestFactoryRun(supervisedDeconflict.key)?.stage, "deconflict");
+  assert.equal(tracker.latestFactoryRun(supervisedDeconflict.key)?.status, "passed");
+});
+
+test("releaseResolvingGroup clears pull_requests.resolvingKey and returns peer issues to In review on deconflict completion, failure, and cancel", async (t) => {
+  const { db, tracker, create } = setupDb(t);
+  tracker.saveFactory({
+    project: null,
+    mode: "running",
+    autonomy: "supervised",
+    maxConcurrency: 4,
+    providerPool: ["codex/gpt-6.3-astra"],
+    verifyCommand: "",
+    maxAttempts: 1,
+  });
+
+  const seedGroup = (label: string, threadId: string) => {
+    const leader = create(`${label} leader`, { status: "In progress", assignee: "AI" });
+    const peer = create(`${label} peer`, { status: "In progress", assignee: "AI" });
+    const sha = "a".repeat(40);
+    db.prepare(
+      "INSERT INTO pull_requests(key,repo,branch,sha,number,status,message,resolvingKey) VALUES(?,'acme/repo',?,?,10,'Resolving','Resolving...',?)",
+    ).run(leader.key, `kestrel/${leader.key.toLowerCase()}-11111111`, sha, leader.key);
+    db.prepare(
+      "INSERT INTO pull_requests(key,repo,branch,sha,number,status,message,resolvingKey) VALUES(?,'acme/repo',?,?,11,'Resolving','Resolving...',?)",
+    ).run(peer.key, `kestrel/${peer.key.toLowerCase()}-22222222`, sha, leader.key);
+    const [run] = tracker.enqueueFactoryRuns({ keys: [leader.key], stage: "deconflict" });
+    tracker.updateFactoryRun(run.id, {
+      status: "running",
+      threadId,
+      branch: `kestrel/${leader.key.toLowerCase()}-11111111`,
+    });
+    return { leader, peer };
+  };
+
+  const passGroup = seedGroup("Pass", "thr-dec-pass");
+  const failGroup = seedGroup("Fail", "thr-dec-fail");
+  const cancelGroup = seedGroup("Cancel", "thr-dec-cancel");
+
+  const threadStates = new Map<string, BulkThreadSnapshot>([
+    [
+      "thr-dec-pass",
+      {
+        threadId: "thr-dec-pass",
+        status: "completed",
+        branch: `kestrel/${passGroup.leader.key.toLowerCase()}-11111111`,
+        pendingRequestCount: 0,
+        updatedAt: new Date().toISOString(),
+        error: null,
+      },
+    ],
+    [
+      "thr-dec-fail",
+      {
+        threadId: "thr-dec-fail",
+        status: "Failed",
+        branch: `kestrel/${failGroup.leader.key.toLowerCase()}-11111111`,
+        pendingRequestCount: 0,
+        updatedAt: new Date().toISOString(),
+        error: "Conflict resolution failed",
+      },
+    ],
+    [
+      "thr-dec-cancel",
+      {
+        threadId: "thr-dec-cancel",
+        status: "running",
+        branch: `kestrel/${cancelGroup.leader.key.toLowerCase()}-11111111`,
+        pendingRequestCount: 0,
+        updatedAt: new Date().toISOString(),
+        error: null,
+      },
+    ],
+  ]);
+
+  const engine = new FactoryEngine(db, {
+    syncStages: true,
+    pollThreads: async (ids) => ({
+      source: "sqlite",
+      threads: new Map(
+        ids.flatMap((id) => {
+          const snap = threadStates.get(id);
+          return snap ? [[id, snap] as const] : [];
+        }),
+      ),
+    }),
+  });
+
+  await engine.tick();
+
+  // Pass group: both PRs cleared, peer moved back to In review.
+  assert.equal(tracker.get(passGroup.leader.key).prStatus, "Needs attention");
+  assert.equal(tracker.get(passGroup.leader.key).resolvingKey, null);
+  assert.equal(tracker.get(passGroup.peer.key).prStatus, "Needs attention");
+  assert.equal(tracker.get(passGroup.peer.key).resolvingKey, null);
+  assert.equal(tracker.get(passGroup.peer.key).status, "In review");
+
+  // Fail group: both PRs cleared, peer and leader moved back to In review.
+  assert.equal(tracker.get(failGroup.leader.key).prStatus, "Needs attention");
+  assert.equal(tracker.get(failGroup.leader.key).resolvingKey, null);
+  assert.equal(tracker.get(failGroup.peer.key).prStatus, "Needs attention");
+  assert.equal(tracker.get(failGroup.peer.key).resolvingKey, null);
+  assert.equal(tracker.get(failGroup.peer.key).status, "In review");
+
+  // Cancel group: still resolving until canceled via performAction.
+  assert.equal(tracker.get(cancelGroup.leader.key).resolvingKey, cancelGroup.leader.key);
+  await engine.performAction(tracker, { action: "cancel", key: cancelGroup.leader.key });
+  assert.equal(tracker.get(cancelGroup.leader.key).prStatus, "Needs attention");
+  assert.equal(tracker.get(cancelGroup.leader.key).resolvingKey, null);
+  assert.equal(tracker.get(cancelGroup.peer.key).prStatus, "Needs attention");
+  assert.equal(tracker.get(cancelGroup.peer.key).resolvingKey, null);
+  assert.equal(tracker.get(cancelGroup.peer.key).status, "In review");
+});
+
+test("non-blocking tick launches slow verify in background without blocking concurrent tick, performAction, or shutdown", async (t) => {
+  const { db, tracker, create } = setupDb(t);
+  tracker.saveFactory({
+    project: null,
+    mode: "running",
+    autonomy: "auto_merge",
+    maxConcurrency: 4,
+    providerPool: ["codex/gpt-6.3-astra"],
+    verifyCommand: "npm test",
+  });
+
+  const slowVerifyIssue = create("Slow verify");
+  const fastIssue = create("Fast sibling");
+  const cancelableIssue = create("Cancelable sibling");
+
+  const [slowRun] = tracker.enqueueFactoryRuns({ keys: [slowVerifyIssue.key], stage: "verify" });
+  tracker.updateFactoryRun(slowRun.id, { worktreePath: `/tmp/wt/${slowVerifyIssue.key}` });
+  tracker.enqueueFactoryRuns({ keys: [cancelableIssue.key], stage: "implement" });
+
+  let verifyStartedResolve: (() => void) | null = null;
+  const verifyStarted = new Promise<void>((resolve) => {
+    verifyStartedResolve = resolve;
+  });
+  let verifyAborted = false;
+  const launched: string[] = [];
+  const changes: Array<Workspace | "all"> = [];
+
+  // Default syncStages (false): tick() must NOT await slow verify!
+  const engine = new FactoryEngine(db, {
+    launchImplement: async (_tracker, run) => {
+      launched.push(run.issueKey);
+      return {
+        threadId: `nb-thr-${launched.length}`,
+        branch: `kestrel/${run.issueKey.toLowerCase()}-12345678`,
+        worktreePath: `/tmp/wt/${run.issueKey}`,
+        link: null,
+      };
+    },
+    runVerify: async ({ signal }) => {
+      verifyStartedResolve?.();
+      return await new Promise<VerifyResult>((resolve) => {
+        signal?.addEventListener(
+          "abort",
+          () => {
+            verifyAborted = true;
+            resolve({
+              ok: false,
+              exitCode: null,
+              timedOut: false,
+              aborted: true,
+              durationMs: 2,
+              outputTail: "",
+            });
+          },
+          { once: true },
+        );
+      });
+    },
+    onChange: (ws) => changes.push(ws),
+  });
+
+  // Tick 1 returns immediately while slow verify stays running in backgroundTasks!
+  await engine.tick();
+  await verifyStarted;
+  assert.equal(tracker.latestFactoryRun(slowVerifyIssue.key)?.status, "leased");
+
+  // While slow verify is still blocked, concurrent performAction and tick() complete immediately!
+  await engine.performAction(tracker, { action: "cancel", key: cancelableIssue.key });
+  assert.equal(tracker.latestFactoryRun(cancelableIssue.key)?.status, "canceled");
+
+  tracker.enqueueFactoryRuns({ keys: [fastIssue.key], stage: "implement" });
+  await engine.tick();
+  assert.ok(launched.includes(fastIssue.key), "concurrent tick must dispatch while slow verify runs");
+
+  // shutdown() aborts the background verify and waitForIdle() settles cleanly.
+  const changesBeforeShutdown = changes.length;
+  engine.shutdown();
+  await engine.waitForIdle();
+  assert.equal(verifyAborted, true);
+  assert.equal(tracker.latestFactoryRun(slowVerifyIssue.key)?.status, "canceled");
+  assert.ok(changes.length > changesBeforeShutdown, "background task completion invokes onChange");
+});
+
+test("executeVerifyRuns never runs in project.path main checkout and resolves isolated linked worktrees", async (t) => {
+  const { db, tracker, create } = setupDb(t);
+  const rootDir = mkdtempSync(join(tmpdir(), "kestrel-wt-test-"));
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+
+  const repoDir = join(rootDir, "main-repo");
+  execFileSync("git", ["init", "-b", "main", repoDir], { stdio: "ignore" });
+  execFileSync("git", ["-C", repoDir, "config", "user.email", "test@example.com"]);
+  execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"]);
+  writeFileSync(join(repoDir, "README.md"), "hello\n");
+  execFileSync("git", ["-C", repoDir, "add", "README.md"]);
+  execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { stdio: "ignore" });
+
+  db.prepare("UPDATE projects SET path=? WHERE key='KES'").run(repoDir);
+  tracker.saveFactory({
+    project: "KES",
+    mode: "running",
+    autonomy: "supervised",
+    maxConcurrency: 4,
+    providerPool: ["codex/gpt-6.3-astra"],
+    verifyCommand: "npm test",
+  });
+
+  const missingWt = create("Missing worktree", { project: "KES" });
+  const mainCheckoutWt = create("Main checkout worktree", { project: "KES" });
+  const linkedWtIssue = create("Linked worktree via git ref", { project: "KES" });
+
+  const branch = `kestrel/${linkedWtIssue.key.toLowerCase()}-abcdef12`;
+  const linkedWtDir = join(rootDir, "wt-linked");
+  execFileSync("git", ["-C", repoDir, "worktree", "add", "-b", branch, linkedWtDir, "main"], {
+    stdio: "ignore",
+  });
+
+  tracker.enqueueFactoryRuns({ keys: [missingWt.key], stage: "verify" });
+  const [mainRun] = tracker.enqueueFactoryRuns({ keys: [mainCheckoutWt.key], stage: "verify" });
+  tracker.updateFactoryRun(mainRun.id, { worktreePath: repoDir });
+  const [linkedRun] = tracker.enqueueFactoryRuns({ keys: [linkedWtIssue.key], stage: "verify" });
+  tracker.updateFactoryRun(linkedRun.id, { branch, worktreePath: null });
+
+  const verifiedCwds: string[] = [];
+  const engine = new FactoryEngine(db, {
+    syncStages: true,
+    runVerify: async ({ cwd }) => {
+      verifiedCwds.push(cwd);
+      return okVerify("isolated ok");
+    },
+  });
+
+  await engine.tick();
+
+  // Missing worktree and main checkout must escalate without running verifyCommand.
+  assert.equal(tracker.latestFactoryRun(missingWt.key)?.status, "needs_human");
+  assert.match(
+    tracker.latestFactoryRun(missingWt.key)?.error ?? "",
+    /No isolated worktree found for verification/,
+  );
+  assert.equal(tracker.get(missingWt.key).status, "In review");
+
+  assert.equal(tracker.latestFactoryRun(mainCheckoutWt.key)?.status, "needs_human");
+  assert.match(
+    tracker.latestFactoryRun(mainCheckoutWt.key)?.error ?? "",
+    /No isolated worktree found for verification/,
+  );
+
+  // Linked worktree discovered from git for-each-ref succeeds and never uses main checkout.
+  assert.equal(verifiedCwds.length, 1);
+  assert.equal(realpathSync(verifiedCwds[0]), realpathSync(linkedWtDir));
+  assert.equal(tracker.latestFactoryRun(linkedWtIssue.key)?.status, "passed");
+});
+
+test("defaultLaunchImplement preserves Starting/Waiting for input sessions and sessions bound to open PRs", async (t) => {
+  const { db, tracker, create } = setupDb(t);
+  tracker.saveFactory({
+    project: "KES",
+    mode: "running",
+    autonomy: "supervised",
+    maxConcurrency: 4,
+    providerPool: ["codex/gpt-6.3-astra"],
+    verifyCommand: "",
+    maxAttempts: 1,
+  });
+
+  const nowIso = new Date().toISOString();
+  const startingIssue = create("Starting session");
+  const waitingInputIssue = create("Waiting for input session");
+  const waitingPrIssue = create("Waiting PR session");
+  const publishingPrIssue = create("Publishing PR session");
+
+  db.prepare(
+    "INSERT INTO resolution_sessions(key,thread,status,branch,started,model) VALUES(?,'thr-s','Starting','kestrel/kes-1-11111111',?,'codex/gpt-6.3-astra')",
+  ).run(startingIssue.key, nowIso);
+  db.prepare(
+    "INSERT INTO resolution_sessions(key,thread,status,branch,started,model) VALUES(?,'thr-w','Waiting for input','kestrel/kes-2-22222222',?,'codex/gpt-6.3-astra')",
+  ).run(waitingInputIssue.key, nowIso);
+  db.prepare(
+    "INSERT INTO resolution_sessions(key,thread,status,branch,started,model) VALUES(?,'thr-p1','completed','kestrel/kes-3-33333333',?,'codex/gpt-6.3-astra')",
+  ).run(waitingPrIssue.key, nowIso);
+  db.prepare(
+    "INSERT INTO pull_requests(key,repo,branch,sha,number,status,message) VALUES(?,'acme/repo','kestrel/kes-3-33333333',?,3,'Waiting','Waiting for checks')",
+  ).run(waitingPrIssue.key, "b".repeat(40));
+  db.prepare(
+    "INSERT INTO resolution_sessions(key,thread,status,branch,started,model) VALUES(?,'thr-p2','completed','kestrel/kes-4-44444444',?,'codex/gpt-6.3-astra')",
+  ).run(publishingPrIssue.key, nowIso);
+  db.prepare(
+    "INSERT INTO pull_requests(key,repo,branch,sha,number,status,message) VALUES(?,'acme/repo','kestrel/kes-4-44444444',?,4,'Publishing','Publishing PR')",
+  ).run(publishingPrIssue.key, "c".repeat(40));
+
+  tracker.enqueueFactoryRuns({
+    keys: [startingIssue.key, waitingInputIssue.key, waitingPrIssue.key, publishingPrIssue.key],
+  });
+
+  // Uses real defaultLaunchImplement (no override).
+  const engine = new FactoryEngine(db, { syncStages: true });
+  await engine.tick();
+
+  // None of the protected sessions may be wiped!
+  for (const key of [
+    startingIssue.key,
+    waitingInputIssue.key,
+    waitingPrIssue.key,
+    publishingPrIssue.key,
+  ]) {
+    const row = db.prepare("SELECT status FROM resolution_sessions WHERE key=?").get(key);
+    assert.ok(row, `resolution_sessions row for ${key} must not be deleted`);
+    assert.equal(tracker.latestFactoryRun(key)?.status, "needs_human");
+  }
+});
+
+test("collectStageCandidates skips issues reassigned away from AI", async (t) => {
+  const { db, tracker, create } = setupDb(t);
+  tracker.saveFactory({
+    project: "KES",
+    mode: "running",
+    autonomy: "supervised",
+    maxConcurrency: 4,
+    providerPool: ["codex/gpt-6.3-astra"],
+    verifyCommand: "",
+  });
+
+  const reassignedToMe = create("Reassigned to Me");
+  const unassigned = create("Unassigned later");
+  const stillAi = create("Still AI");
+  tracker.enqueueFactoryRuns({ keys: [reassignedToMe.key, unassigned.key, stillAi.key] });
+
+  const meFresh = tracker.get(reassignedToMe.key);
+  tracker.update({ key: meFresh.key, version: meFresh.version, changes: { assignee: "Me" } });
+  const unFresh = tracker.get(unassigned.key);
+  tracker.update({ key: unFresh.key, version: unFresh.version, changes: { assignee: "Unassigned" } });
+
+  const launched: string[] = [];
+  const engine = new FactoryEngine(db, {
+    syncStages: true,
+    launchImplement: async (_tracker, run) => {
+      launched.push(run.issueKey);
+      return {
+        threadId: `ai-thr-${launched.length}`,
+        branch: `kestrel/${run.issueKey.toLowerCase()}-12345678`,
+        worktreePath: null,
+        link: null,
+      };
+    },
+  });
+
+  await engine.tick();
+  assert.deepEqual(launched, [stillAi.key]);
+  assert.equal(tracker.latestFactoryRun(reassignedToMe.key)?.status, "queued");
+  assert.equal(tracker.latestFactoryRun(unassigned.key)?.status, "queued");
+});
+
+test("reconcileRunningT3Runs reclaims missing threads after 2-minute grace window and deleted threads immediately", async (t) => {
+  const { db, tracker, create } = setupDb(t);
+  tracker.saveFactory({
+    project: "KES",
+    mode: "running",
+    autonomy: "supervised",
+    maxConcurrency: 2,
+    providerPool: ["codex/gpt-6.3-astra"],
+    verifyCommand: "",
+    maxAttempts: 2,
+  });
+
+  let clock = Date.parse("2027-01-01T00:00:00.000Z");
+  const retryMissing = create("Missing retries");
+  const escalateMissing = create("Missing escalates");
+  const queuedBehind = create("Queued behind leaked slots");
+  const deletedImmediate = create("Explicitly deleted thread");
+
+  const [r1, r2] = tracker.enqueueFactoryRuns({ keys: [retryMissing.key, escalateMissing.key] });
+  tracker.updateFactoryRun(r1.id, {
+    status: "running",
+    threadId: "thr-missing-1",
+    startedAt: new Date(clock).toISOString(),
+    attempt: 1,
+    maxAttempts: 2,
+  });
+  tracker.updateFactoryRun(r2.id, {
+    status: "running",
+    threadId: "thr-missing-2",
+    startedAt: new Date(clock).toISOString(),
+    attempt: 2,
+    maxAttempts: 2,
+  });
+  tracker.enqueueFactoryRuns({ keys: [queuedBehind.key] });
+
+  const launched: string[] = [];
+  const deletedIds = new Set<string>();
+  const engine = new FactoryEngine(db, {
+    syncStages: true,
+    now: () => clock,
+    pollThreads: async () =>
+      ({
+        source: "sqlite",
+        threads: new Map(),
+        deletedThreadIds: new Set(deletedIds),
+      }) as BulkThreadPollResult,
+    launchImplement: async (_tracker, run) => {
+      launched.push(run.issueKey);
+      return {
+        threadId: `reclaimed-${launched.length}`,
+        branch: `kestrel/${run.issueKey.toLowerCase()}-12345678`,
+        worktreePath: null,
+        link: null,
+      };
+    },
+  });
+
+  // Before 2-minute grace window: missing threads stay running, queuedBehind stays blocked by WIP=2.
+  clock += 60_000;
+  await engine.tick();
+  assert.equal(tracker.latestFactoryRun(retryMissing.key)?.status, "running");
+  assert.equal(tracker.latestFactoryRun(escalateMissing.key)?.status, "running");
+  assert.deepEqual(launched, []);
+
+  // At 2-minute grace window: missing threads are reclaimed -> retry_wait & needs_human -> WIP slot freed!
+  clock += 60_000;
+  await engine.tick();
+  assert.equal(tracker.latestFactoryRun(retryMissing.key)?.status, "retry_wait");
+  assert.equal(tracker.latestFactoryRun(retryMissing.key)?.attempt, 2);
+  assert.equal(tracker.latestFactoryRun(retryMissing.key)?.threadId, null);
+  assert.equal(tracker.latestFactoryRun(escalateMissing.key)?.status, "needs_human");
+  assert.equal(tracker.get(escalateMissing.key).status, "In review");
+  assert.deepEqual(launched, [queuedBehind.key]);
+
+  // Explicit deletedThreadIds reclaims immediately even before 2-minute grace window.
+  const [rDel] = tracker.enqueueFactoryRuns({ keys: [deletedImmediate.key] });
+  tracker.updateFactoryRun(rDel.id, {
+    status: "running",
+    threadId: "thr-deleted-now",
+    startedAt: new Date(clock).toISOString(),
+    attempt: 2,
+    maxAttempts: 2,
+  });
+  deletedIds.add("thr-deleted-now");
+  clock += 5_000;
+  await engine.tick();
+  assert.equal(tracker.latestFactoryRun(deletedImmediate.key)?.status, "needs_human");
+});
+
+test("performAction cancel, retry, and move_lane(queue) interrupt active T3 sessions and pause Waiting PRs", async (t) => {
+  const { db, tracker, create } = setupDb(t);
+  tracker.saveFactory({
+    project: "KES",
+    mode: "paused",
+    autonomy: "supervised",
+    maxConcurrency: 4,
+    providerPool: ["codex/gpt-6.3-astra"],
+    verifyCommand: "",
+  });
+
+  const stoppedTargets: StopTarget[] = [];
+  let stopResponse: { authorize: string } | { failures: { key: string; message: string }[] } = {
+    failures: [],
+  };
+
+  const engine = new FactoryEngine(db, {
+    syncStages: true,
+    stopSessions: async (_tracker, targets) => {
+      stoppedTargets.push(...targets);
+      return stopResponse;
+    },
+  });
+
+  // 1. Waiting PR paused on cancel via stopLocal.
+  const waitingPrCancel = create("Waiting PR cancel", { status: "In review", assignee: "AI" });
+  db.prepare(
+    "INSERT INTO pull_requests(key,repo,branch,sha,number,status,message,lease) VALUES(?,'acme/repo','kestrel/kes-1-11111111',?,1,'Waiting','Waiting for checks',0)",
+  ).run(waitingPrCancel.key, "a".repeat(40));
+  tracker.enqueueFactoryRuns({ keys: [waitingPrCancel.key], stage: "integrate" });
+
+  await engine.performAction(tracker, { action: "cancel", key: waitingPrCancel.key });
+  assert.equal(tracker.get(waitingPrCancel.key).prStatus, "Needs attention");
+  assert.equal(tracker.get(waitingPrCancel.key).prMessage, "Auto-merge paused.");
+  assert.equal(tracker.latestFactoryRun(waitingPrCancel.key)?.status, "canceled");
+
+  // 2. Waiting PR paused on move_lane("queue") and issue moves back to Todo.
+  const waitingPrQueue = create("Waiting PR queue", { status: "In review", assignee: "AI" });
+  db.prepare(
+    "INSERT INTO pull_requests(key,repo,branch,sha,number,status,message,lease) VALUES(?,'acme/repo','kestrel/kes-2-22222222',?,2,'Waiting','Waiting for checks',0)",
+  ).run(waitingPrQueue.key, "b".repeat(40));
+  tracker.enqueueFactoryRuns({ keys: [waitingPrQueue.key], stage: "integrate" });
+
+  await engine.performAction(tracker, { action: "move_lane", key: waitingPrQueue.key, lane: "queue" });
+  assert.equal(tracker.get(waitingPrQueue.key).prStatus, "Needs attention");
+  assert.equal(tracker.get(waitingPrQueue.key).status, "Todo");
+
+  // 3. Active T3 session: authorize required throws Problem and leaves factory run active.
+  const activeSession = create("Active session", { status: "In progress", assignee: "AI" });
+  db.prepare(
+    "INSERT INTO resolution_sessions(key,thread,status,branch,started,model) VALUES(?,'thr-act','running','kestrel/kes-3-33333333',?,'codex/gpt-6.3-astra')",
+  ).run(activeSession.key, new Date().toISOString());
+  const [actRun] = tracker.enqueueFactoryRuns({ keys: [activeSession.key], stage: "implement" });
+  tracker.updateFactoryRun(actRun.id, { status: "running", threadId: "thr-act" });
+
+  stopResponse = { authorize: "http://127.0.0.1:9999/oauth" };
+  await assert.rejects(
+    () => engine.performAction(tracker, { action: "cancel", key: activeSession.key }),
+    (err: unknown) => err instanceof Problem && err.status === 409,
+  );
+  assert.equal(tracker.latestFactoryRun(activeSession.key)?.status, "running");
+
+  // Interrupt failure also throws Problem and preserves active run.
+  stopResponse = { failures: [{ key: activeSession.key, message: "T3 interrupt timed out" }] };
+  await assert.rejects(
+    () => engine.performAction(tracker, { action: "retry", key: activeSession.key }),
+    (err: unknown) => err instanceof Problem && /T3 interrupt timed out/.test(err.message),
+  );
+  assert.equal(tracker.latestFactoryRun(activeSession.key)?.status, "running");
+
+  // Successful session interrupt cancels active run and completes retry.
+  stopResponse = { failures: [] };
+  await engine.performAction(tracker, { action: "retry", key: activeSession.key });
+  assert.ok(
+    stoppedTargets.some((target) => target.key === activeSession.key && target.target === "session"),
+  );
+  assert.equal(tracker.latestFactoryRun(activeSession.key)?.status, "queued");
+});
+
+test("defaultLaunchReview fails closed without forging pass and passes inspected Snapshot once", async (t) => {
+  const { db, tracker, create } = setupDb(t);
+  db.prepare("UPDATE projects SET path='/tmp/fake-review-repo' WHERE key='KES'").run();
+  tracker.saveFactory({
+    project: "KES",
+    mode: "running",
+    autonomy: "auto_merge",
+    maxConcurrency: 4,
+    providerPool: ["codex/gpt-6.3-astra", "claudeAgent/claude-opus-5-6"],
+    verifyCommand: "",
+    reviewModel: "claudeAgent/claude-opus-5-6",
+    maxAttempts: 3,
+  });
+
+  const fakeSnapshot: Snapshot = {
+    root: "/tmp/fake-review-repo",
+    worktree: "/tmp/wt/KES-1",
+    dirty: false,
+    originRepo: "acme/repo",
+    repo: "acme/repo",
+    branch: "kestrel/kes-1-12345678",
+    head: "a".repeat(40),
+    tree: "b".repeat(40),
+    base: "c".repeat(40),
+    files: ["src/index.ts"],
+    stats: "1 file changed, 10 insertions(+)",
+  };
+
+  // 1. Default review runner (no launchReview override) must fail closed to needs_human immediately!
+  const closedIssue = create("Default review fails closed", { project: "KES" });
+  tracker.enqueueFactoryRuns({ keys: [closedIssue.key], stage: "review" });
+
+  let inspectCalls = 0;
+  let integrateCalls = 0;
+  const closedEngine = new FactoryEngine(db, {
+    syncStages: true,
+    inspectWorktree: async () => {
+      inspectCalls++;
+      return fakeSnapshot;
+    },
+    integratePr: async () => {
+      integrateCalls++;
+      return { status: "merged", message: "Should never merge" };
+    },
+  });
+
+  await closedEngine.tick();
+  assert.equal(inspectCalls, 1, "inspectWorktree must run exactly once (no double scan)");
+  assert.equal(integrateCalls, 0, "default review must never rubber-stamp into integrate");
+  assert.equal(tracker.latestFactoryRun(closedIssue.key)?.status, "needs_human");
+  assert.equal(tracker.get(closedIssue.key).status, "In review");
+  assert.match(tracker.latestFactoryRun(closedIssue.key)?.error ?? "", /review runner|manual/i);
+
+  // 2. Custom launchReview receives the already-inspected Snapshot as 4th argument.
+  const customIssue = create("Custom review gets snapshot", { project: "KES" });
+  tracker.enqueueFactoryRuns({ keys: [customIssue.key], stage: "review" });
+  let receivedSnapshot: Snapshot | null | undefined;
+  let customInspectCalls = 0;
+
+  const customEngine = new FactoryEngine(db, {
+    syncStages: true,
+    inspectWorktree: async () => {
+      customInspectCalls++;
+      return fakeSnapshot;
+    },
+    launchReview: async (_tracker, _run, _selection, snapshot) => {
+      receivedSnapshot = snapshot;
+      return { ok: true, summary: "Verified snapshot review" };
+    },
+    integratePr: async () => ({ status: "merged", message: "Merged" }),
+  });
+
+  await customEngine.tick();
+  assert.equal(customInspectCalls, 1);
+  assert.deepEqual(receivedSnapshot, fakeSnapshot);
+  assert.equal(tracker.get(customIssue.key).status, "Done");
+});
+
+test("review cooldown does not spin, atomic updateRunningT3Run prevents leaked leases, workspaceConcurrencyCap honors running project overrides, and dispatch_now rejects paused/draining", async (t) => {
+  const { db, tracker, create } = setupDb(t);
+
+  // 1. Review cooldown does not spin-loop when implement provider is healthy and reviewModel provider is cooled down.
+  tracker.saveFactory({
+    project: "KES",
+    mode: "running",
+    autonomy: "supervised",
+    maxConcurrency: 4,
+    providerPool: ["codex/gpt-6.3-astra"],
+    verifyCommand: "",
+    reviewModel: "claudeAgent/claude-opus-5-6",
+  });
+
+  let clock = Date.parse("2027-02-01T00:00:00.000Z");
+  const reviewCoolIssue = create("Review cooldown", { project: "KES" });
+  const [revRun] = tracker.enqueueFactoryRuns({ keys: [reviewCoolIssue.key], stage: "review" });
+  tracker.updateFactoryRun(revRun.id, { provider: "codex", model: "gpt-6.3-astra" });
+
+  let reviewCalls = 0;
+  const coolEngine = new FactoryEngine(db, {
+    syncStages: true,
+    now: () => clock,
+    launchReview: async () => {
+      reviewCalls++;
+      return { ok: true, summary: "Reviewed" };
+    },
+  });
+  const resetIso = new Date(clock + 5 * 60_000).toISOString();
+  coolEngine.pool.markRateLimited("claudeAgent", resetIso, clock);
+
+  await coolEngine.tick();
+  assert.equal(reviewCalls, 0);
+  const afterCooldown = tracker.latestFactoryRun(reviewCoolIssue.key);
+  assert.equal(afterCooldown?.status, "retry_wait");
+  assert.equal(afterCooldown?.nextRetryAt, resetIso, "nextRetryAt must match review provider cooldown");
+
+  // Second tick before cooldown expires must NOT rewrite the row (no spin-loop).
+  const revBefore = tracker.settings().revision;
+  clock += 1000;
+  await coolEngine.tick();
+  assert.equal(tracker.settings().revision, revBefore, "cooldown wait must not spin DB writes");
+
+  // 2. Atomic updateRunningT3Run leaves zero leaked leases when threadId changes concurrently during poll.
+  const raceIssue = create("Concurrent thread mismatch", { project: "KES" });
+  const [raceRun] = tracker.enqueueFactoryRuns({ keys: [raceIssue.key], stage: "implement" });
+  tracker.updateFactoryRun(raceRun.id, {
+    status: "running",
+    threadId: "thr-old",
+    startedAt: new Date(clock).toISOString(),
+  });
+
+  const raceEngine = new FactoryEngine(db, {
+    syncStages: true,
+    now: () => clock,
+    pollThreads: async () => {
+      // Simulate concurrent update changing threadId before updateRunningT3Run commits.
+      db.prepare("UPDATE factory_runs SET threadId='thr-new' WHERE id=?").run(raceRun.id);
+      return {
+        source: "sqlite",
+        threads: new Map([
+          [
+            "thr-old",
+            {
+              threadId: "thr-old",
+              status: "completed",
+              branch: "kestrel/kes-99-12345678",
+              pendingRequestCount: 0,
+              updatedAt: new Date(clock).toISOString(),
+              error: null,
+            },
+          ],
+        ]),
+      };
+    },
+  });
+
+  await raceEngine.tick();
+  const raceAfter = tracker.latestFactoryRun(raceIssue.key);
+  assert.equal(raceAfter?.status, "running", "atomic CAS must not leave run stuck in leased");
+  assert.equal(raceAfter?.leaseUntil, 0, "atomic CAS must not leak a lease");
+  assert.equal(raceAfter?.threadId, "thr-new");
+
+  // 3. workspaceConcurrencyCap honors running project overrides when persisted default config is paused.
+  tracker.cancelActiveRuns(reviewCoolIssue.key);
+  tracker.cancelActiveRuns(raceIssue.key);
+  tracker.saveFactory({
+    project: null,
+    mode: "paused",
+    autonomy: "supervised",
+    maxConcurrency: 2,
+    providerPool: ["codex/gpt-6.3-astra"],
+    verifyCommand: "",
+  });
+  tracker.saveFactory({
+    project: "KES",
+    mode: "running",
+    autonomy: "supervised",
+    maxConcurrency: 3,
+    providerPool: ["codex/gpt-6.3-astra"],
+    verifyCommand: "",
+  });
+  tracker.saveFactory({
+    project: "WEB",
+    mode: "running",
+    autonomy: "supervised",
+    maxConcurrency: 3,
+    providerPool: ["codex/gpt-6.3-astra"],
+    verifyCommand: "",
+  });
+
+  const capIssues = [
+    create("KES 1", { project: "KES" }),
+    create("KES 2", { project: "KES" }),
+    create("KES 3", { project: "KES" }),
+    create("WEB 1", { project: "WEB" }),
+    create("WEB 2", { project: "WEB" }),
+    create("WEB 3", { project: "WEB" }),
+  ];
+  tracker.enqueueFactoryRuns({ keys: capIssues.map((i) => i.key) });
+
+  const dispatchedCap: string[] = [];
+  const capEngine = new FactoryEngine(db, {
+    syncStages: true,
+    launchImplement: async (_tracker, run) => {
+      dispatchedCap.push(run.issueKey);
+      return {
+        threadId: `cap-${dispatchedCap.length}`,
+        branch: `kestrel/${run.issueKey.toLowerCase()}-12345678`,
+        worktreePath: null,
+        link: null,
+      };
+    },
+  });
+
+  assert.equal(capEngine.snapshot(tracker).telemetry.maxConcurrency, 6);
+  await capEngine.tick();
+  assert.equal(
+    dispatchedCap.length,
+    6,
+    "workspace cap must sum running project overrides (3+3=6) when default config is paused",
+  );
+
+  // 4. dispatch_now (and move_lane implementing) rejected with 409 when paused or draining.
+  const infIssue = create("Blocked by paused/draining", { project: "INF" });
+  await assert.rejects(
+    () => capEngine.performAction(tracker, { action: "dispatch_now", key: infIssue.key }),
+    (err: unknown) =>
+      err instanceof Problem &&
+      err.status === 409 &&
+      err.message === "Factory is paused or draining. Switch mode to Running before dispatching.",
+  );
+
+  tracker.setFactoryMode("INF", "draining");
+  await assert.rejects(
+    () =>
+      capEngine.performAction(tracker, {
+        action: "move_lane",
+        key: infIssue.key,
+        lane: "implementing",
+      }),
+    (err: unknown) =>
+      err instanceof Problem &&
+      err.status === 409 &&
+      err.message === "Factory is paused or draining. Switch mode to Running before dispatching.",
+  );
 });

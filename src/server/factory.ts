@@ -1,3 +1,5 @@
+import { realpath } from "node:fs/promises";
+import { resolve } from "node:path";
 import {
   type Approval,
   closed,
@@ -10,9 +12,11 @@ import {
   type FactoryStage,
   factoryRunActionInput,
   type Issue,
+  modelSelection,
   type ProviderHealth,
   priorities,
   projectKey,
+  type ReviewPlan,
   type Session,
   type StopResult,
   type StopTarget,
@@ -22,7 +26,14 @@ import {
 import { summarize, type UsageLimit } from "../shared/usage";
 import { git, repoRoot } from "./git";
 import { ProviderPool, splitModelSelection } from "./provider-pool";
-import { inspectChanges, type Snapshot } from "./review-git";
+import {
+  checkSnapshot,
+  command,
+  commitChanges,
+  inspectChanges,
+  pushBranch,
+  type Snapshot,
+} from "./review-git";
 import { Reviews } from "./reviews";
 import { stopIssues } from "./stop";
 import { type Database, transaction } from "./storage";
@@ -39,8 +50,17 @@ const INTEGRATE_WAIT_RETRY_MS = 30_000;
 const RETRY_BASE_BACKOFF_MS = 15_000;
 const RETRY_MAX_BACKOFF_MS = 15 * 60 * 1000;
 const FALLBACK_COOLDOWN_MS = 30_000;
+const MISSING_THREAD_GRACE_MS = 120_000;
 const MAX_FAILURE_TAIL_CHARS = 4000;
 const IMPORTED_GUARD_MESSAGE = "Imported GitHub issues require human review before merge";
+const SUPERVISED_GUARD_MESSAGE = "Supervised mode requires human review before publishing or merging";
+const ACTIVE_SESSION_STATUSES = new Set([
+  "running",
+  "starting",
+  "preparing",
+  "queued",
+  "waiting for input",
+]);
 
 export interface FactoryTickStats {
   reconciled: number;
@@ -74,11 +94,13 @@ export interface FactoryEngineDeps {
     tracker: Tracker,
     run: FactoryRun,
     selection: string,
+    snapshot?: Snapshot | null,
   ) => Promise<{
     ok: boolean;
     summary: string;
     threadId?: string | null;
     costUsd?: number | null;
+    escalate?: boolean;
   }>;
   runVerify?: typeof runVerifyCommand;
   inspectWorktree?: (root: string, issue: Issue, session: Session) => Promise<Snapshot>;
@@ -98,6 +120,7 @@ export interface FactoryEngineDeps {
   runDueCrons?: () => Promise<void>;
   onChange?: (workspace: Workspace | "all") => void;
   perProviderLimit?: number;
+  syncStages?: boolean;
 }
 
 interface ScopedRunRow {
@@ -210,23 +233,31 @@ function gateOrIntegrate(issue: Issue, config: FactoryConfig, supervisedReason: 
 
 function nextPipelineStep(stage: FactoryStage, issue: Issue, config: FactoryConfig): PipelineNext {
   const hasVerify = config.verifyCommand.trim().length > 0;
-  if (stage === "implement") {
+  if (stage === "implement" || stage === "deconflict") {
     if (hasVerify) return { kind: "stage", stage: "verify" };
     if (config.reviewModel) return { kind: "stage", stage: "review" };
-    return gateOrIntegrate(issue, config, "Ready for human review");
-  }
-  if (stage === "deconflict") {
-    if (hasVerify) return { kind: "stage", stage: "verify" };
-    if (issue.source && !config.allowImportedAutoMerge) {
-      return { kind: "imported_guard", reason: IMPORTED_GUARD_MESSAGE };
-    }
-    return { kind: "stage", stage: "integrate" };
+    return gateOrIntegrate(
+      issue,
+      config,
+      stage === "deconflict"
+        ? "Conflicts resolved and ready for human review"
+        : "Ready for human review",
+    );
   }
   if (stage === "verify") {
     if (config.reviewModel) return { kind: "stage", stage: "review" };
     return gateOrIntegrate(issue, config, "Verified and ready for human review");
   }
   return gateOrIntegrate(issue, config, "Reviewed and ready for human review");
+}
+
+function providerFamily(provider: string): string {
+  const base = provider
+    .trim()
+    .toLowerCase()
+    .replace(/[_-]\d+$/, "");
+  if (base === "claudeagent" || base === "claude") return "claude";
+  return base;
 }
 
 function compareQueueCandidates(a: QueueCandidate, b: QueueCandidate): number {
@@ -241,11 +272,10 @@ function workspaceConcurrencyCap(
   persisted: readonly FactoryConfig[],
   defaultConfig: FactoryConfig,
 ): number {
-  if (persisted.some((c) => c.project === null)) return defaultConfig.maxConcurrency;
   const runningProjects = persisted.filter((c) => c.project !== null && c.mode === "running");
-  return runningProjects.length
-    ? runningProjects.reduce((sum, c) => sum + c.maxConcurrency, 0)
-    : defaultConfig.maxConcurrency;
+  return defaultConfig.mode === "running" || runningProjects.length === 0
+    ? defaultConfig.maxConcurrency
+    : runningProjects.reduce((sum, c) => sum + c.maxConcurrency, 0);
 }
 
 function isDue(run: FactoryRun, nowMs: number): boolean {
@@ -298,31 +328,64 @@ async function defaultLaunchImplement(
   selection: string,
   retryFeedback: string | null,
 ) {
+  const validatedModel = modelSelection.parse(selection);
+  const issue = transaction(tracker.db, () => {
+    const fresh = tracker.get(run.issueKey);
+    if (closed(fresh) || fresh.archived || fresh.example) {
+      throw new Problem("Choose an open, non-example issue.", 409);
+    }
+    if (fresh.resolvingKey) {
+      throw new Problem(`Wait for conflict resolution on ${fresh.resolvingKey} to finish.`, 409);
+    }
+    if (
+      fresh.prStatus === "Publishing" ||
+      fresh.prStatus === "Waiting" ||
+      fresh.prStatus === "Resolving"
+    ) {
+      throw new Problem("Finish or pause the pending merge before launching a new session.", 409);
+    }
+    if (
+      tracker.db
+        .prepare("SELECT 1 FROM pull_requests WHERE key=? AND lease>?")
+        .get(fresh.key, Date.now())
+    ) {
+      throw new Problem("Wait for the T3 request to finish before editing this issue.", 409);
+    }
+    const existing = session(tracker, fresh.key);
+    if (existing && ACTIVE_SESSION_STATUSES.has(existing.status.trim().toLowerCase())) {
+      throw new Problem(
+        `Issue ${fresh.key} already has an active T3 session (${existing.status}).`,
+        409,
+      );
+    }
+    let touched = false;
+    if (fresh.modelOverride !== validatedModel) {
+      const now = new Date().toISOString();
+      tracker.db
+        .prepare("UPDATE issues SET modelOverride=?,version=version+1,updated=? WHERE key=?")
+        .run(validatedModel, now, fresh.key);
+      tracker.db
+        .prepare("INSERT INTO events(key,actor,kind,body,time) VALUES(?,'Factory','changed',?,?)")
+        .run(fresh.key, `Changed AI model to ${validatedModel}`, now);
+      touched = true;
+    }
+    if (existing) {
+      tracker.db.prepare("DELETE FROM resolution_sessions WHERE key=?").run(fresh.key);
+      touched = true;
+    }
+    if (touched) tracker.touch();
+    return tracker.get(fresh.key);
+  });
   if (retryFeedback) {
     tracker.comment({
       key: run.issueKey,
       body: `Factory retry feedback (attempt ${run.attempt}):\n\n${retryFeedback}`,
     });
   }
-  let issue = tracker.get(run.issueKey);
-  const existing = session(tracker, issue.key);
-  if (existing && !["running", "starting", "preparing", "queued"].includes(existing.status)) {
-    transaction(tracker.db, () => {
-      tracker.db.prepare("DELETE FROM resolution_sessions WHERE key=?").run(issue.key);
-      tracker.touch();
-    });
-    issue = tracker.get(issue.key);
-  }
-  if (!issue.sessionStatus && issue.modelOverride !== selection) {
-    issue = tracker.update({
-      key: issue.key,
-      version: issue.version,
-      changes: { modelOverride: selection },
-    });
-  }
-  const started = await launch(tracker, issue.key, issue.version);
-  if (!started?.thread) throw new Problem(`T3 did not return a thread ID for ${issue.key}.`);
-  const project = tracker.project(issue.project);
+  const latest = tracker.get(issue.key);
+  const started = await launch(tracker, latest.key, latest.version);
+  if (!started?.thread) throw new Problem(`T3 did not return a thread ID for ${latest.key}.`);
+  const project = tracker.project(latest.project);
   let worktreePath: string | null = null;
   if (project.path) {
     try {
@@ -338,26 +401,212 @@ async function defaultLaunchImplement(
   return { threadId: started.thread, branch: started.branch, worktreePath, link: started.link };
 }
 
-async function defaultLaunchReview(tracker: Tracker, run: FactoryRun, selection: string) {
-  const issue = tracker.get(run.issueKey);
-  const project = tracker.project(issue.project);
-  const current = session(tracker, issue.key);
-  if (project.path && current) {
-    const snap = await inspectChanges(project.path, issue, current);
-    return {
-      ok: true,
-      summary: `Reviewed ${snap.files.length} changed file(s) with ${selection}${snap.stats ? ` (${snap.stats})` : ""}`,
-      threadId: null,
-      costUsd: null,
-    };
+async function defaultLaunchReview(
+  _tracker: Tracker,
+  _run: FactoryRun,
+  selection: string,
+  _snapshot?: Snapshot | null,
+) {
+  return {
+    ok: false,
+    escalate: true,
+    summary: `Automated model review (${selection}) requires a configured review runner or manual human review.`,
+    threadId: null,
+    costUsd: null,
+  };
+}
+
+interface AutoPrPull {
+  number: number;
+  state: "OPEN" | "MERGED" | "CLOSED";
+  headRefName: string;
+  headRefOid: string;
+  baseRefName: string;
+  isCrossRepository: boolean;
+  isDraft: boolean;
+}
+
+const AUTO_PR_FIELDS = "number,state,headRefName,headRefOid,baseRefName,isCrossRepository,isDraft";
+
+async function publishAutoPr(
+  db: Database,
+  tracker: Tracker,
+  latest: Issue,
+  plan: ReviewPlan,
+  approvalPayload: Approval,
+): Promise<{
+  status: "merged" | "waiting" | "dirty" | "needs_human";
+  message: string;
+  headSha: string | null;
+  treeSha: string | null;
+}> {
+  const current = session(tracker, latest.key);
+  const root = tracker.project(latest.project).path;
+  if (!current?.thread || current.status !== "completed" || !root) {
+    throw new Problem("Review a completed T3 session with a connected repository and a human reviewer.");
   }
-  return { ok: true, summary: `Review check passed (${selection})`, threadId: null, costUsd: null };
+  const inspected = await inspectChanges(root, latest, current);
+  const snapshot: Snapshot = { ...inspected, repo: plan.repo };
+  checkSnapshot(snapshot, approvalPayload);
+
+  transaction(db, () => {
+    const fresh = tracker.get(latest.key);
+    if (
+      fresh.version !== latest.version ||
+      fresh.status !== "In review" ||
+      fresh.archived ||
+      fresh.example ||
+      fresh.assignee !== "AI" ||
+      (fresh.prStatus && fresh.prStatus !== "Needs attention") ||
+      db.prepare("SELECT 1 FROM pull_requests WHERE key=? AND lease>?").get(fresh.key, Date.now())
+    ) {
+      throw new Problem("This review changed. Refresh the issue before continuing.", 409);
+    }
+    if (tracker.project(fresh.project).path !== root || (fresh.prNumber && fresh.prRepo !== plan.repo)) {
+      throw new Problem("The repository changed. Check the project first.");
+    }
+    db.prepare(
+      `INSERT INTO pull_requests(key,repo,branch,sha,status,message,lease,draft)
+       VALUES(?,?,?,'','Publishing','Publishing PR in Auto PR mode…',?,?)
+       ON CONFLICT(key) DO UPDATE SET repo=excluded.repo,branch=excluded.branch,status=excluded.status,
+         message=excluded.message,lease=excluded.lease,draft=excluded.draft,sha=''`,
+    ).run(
+      latest.key,
+      plan.repo,
+      plan.branch,
+      Date.now() + INTEGRATE_LEASE_MS,
+      JSON.stringify(approvalPayload),
+    );
+    tracker.touch();
+  });
+
+  try {
+    const sha = await commitChanges(snapshot, approvalPayload);
+    db.prepare("UPDATE pull_requests SET sha=? WHERE key=?").run(sha, latest.key);
+    const prior = latest.prNumber
+      ? (JSON.parse(
+          await command("gh", [
+            "pr",
+            "view",
+            String(latest.prNumber),
+            "--repo",
+            plan.repo,
+            "--json",
+            AUTO_PR_FIELDS,
+          ]),
+        ) as AutoPrPull)
+      : (
+          JSON.parse(
+            await command("gh", [
+              "pr",
+              "list",
+              "--repo",
+              plan.repo,
+              "--state",
+              "all",
+              "--head",
+              plan.branch,
+              "--base",
+              "main",
+              "--json",
+              AUTO_PR_FIELDS,
+            ]),
+          ) as AutoPrPull[]
+        ).find((p) => p.isCrossRepository === false && p.headRefName === plan.branch);
+
+    if (
+      prior &&
+      (prior.baseRefName !== "main" ||
+        prior.isCrossRepository !== false ||
+        prior.headRefName !== plan.branch ||
+        prior.state === "CLOSED" ||
+        prior.isDraft)
+    ) {
+      throw new Problem(
+        "The previous pull request is closed, a draft, or has a different destination. Check it on GitHub.",
+      );
+    }
+
+    if (prior?.state === "MERGED") {
+      const mergedMessage = `PR #${prior.number} merged into main.`;
+      transaction(db, () => {
+        db.prepare(
+          "UPDATE pull_requests SET number=?,status='Merged',message=?,lease=0,draft=NULL,checkAfter=0 WHERE key=?",
+        ).run(prior.number, mergedMessage, latest.key);
+        tracker.touch();
+      });
+      return { status: "merged", message: mergedMessage, headSha: sha, treeSha: plan.tree };
+    }
+
+    if (prior?.headRefOid !== sha) {
+      await pushBranch(snapshot.root, snapshot.originRepo, plan.branch, sha);
+    }
+
+    let number = prior?.number;
+    if (!number) {
+      const created = JSON.parse(
+        await command(
+          "gh",
+          ["api", "--method", "POST", `repos/${plan.repo}/pulls`, "--input", "-"],
+          undefined,
+          JSON.stringify({
+            title: approvalPayload.title,
+            body: approvalPayload.body,
+            head: approvalPayload.branch,
+            base: "main",
+          }),
+        ),
+      ) as { number?: unknown };
+      if (
+        typeof created.number !== "number" ||
+        !Number.isSafeInteger(created.number) ||
+        created.number < 1
+      ) {
+        throw new Problem("GitHub did not confirm a PR number. Retry to reconnect.");
+      }
+      number = created.number;
+    }
+
+    const prMessage = "PR opened in Auto PR mode; awaiting human merge";
+    transaction(db, () => {
+      db.prepare(
+        "UPDATE pull_requests SET number=?,status='Needs attention',message=?,lease=0,draft=NULL,checkAfter=0 WHERE key=?",
+      ).run(number, prMessage, latest.key);
+      db.prepare("UPDATE alerts SET seen=1 WHERE key=?").run(latest.key);
+      db.prepare("INSERT INTO events(key,actor,kind,body,time) VALUES(?,'Factory','git',?,?)").run(
+        latest.key,
+        `Opened https://github.com/${plan.repo}/pull/${number} (${sha.slice(0, 10)}) in Auto PR mode; awaiting human merge.`,
+        new Date().toISOString(),
+      );
+      tracker.touch();
+    });
+
+    return {
+      status: "needs_human",
+      message: "PR opened; awaiting human merge",
+      headSha: sha,
+      treeSha: plan.tree,
+    };
+  } catch (error) {
+    const message = errorMessage(error);
+    transaction(db, () => {
+      db.prepare("UPDATE pull_requests SET status='Needs attention',message=?,lease=0 WHERE key=?").run(
+        message,
+        latest.key,
+      );
+      tracker.touch();
+    });
+    return { status: "needs_human", message, headSha: plan.head, treeSha: plan.tree };
+  }
 }
 
 function defaultIntegratePr(db: Database): NonNullable<FactoryEngineDeps["integratePr"]> {
   const reviews = new Reviews(db);
   return async (tracker, run, config) => {
     const issue = tracker.get(run.issueKey);
+    if (config.autonomy === "supervised") {
+      return { status: "needs_human", message: SUPERVISED_GUARD_MESSAGE };
+    }
     if (issue.source && !config.allowImportedAutoMerge) {
       return { status: "needs_human", message: IMPORTED_GUARD_MESSAGE };
     }
@@ -378,7 +627,17 @@ function defaultIntegratePr(db: Database): NonNullable<FactoryEngineDeps["integr
         }
       });
     }
-    if (issue.prStatus === "Waiting") {
+    const afterTransition = tracker.get(issue.key);
+    if (afterTransition.prStatus === "Waiting") {
+      if (config.autonomy !== "auto_merge") {
+        reviews.pause(tracker, afterTransition.key);
+        return {
+          status: "needs_human",
+          message: "PR opened; awaiting human merge",
+          headSha: run.headSha,
+          treeSha: run.treeSha,
+        };
+      }
       await reviews.poll();
       return mapPrStatusOutcome(tracker.get(issue.key), run.headSha, run.treeSha);
     }
@@ -388,14 +647,6 @@ function defaultIntegratePr(db: Database): NonNullable<FactoryEngineDeps["integr
       return {
         status: "dirty",
         message: "Pull request has merge conflicts with main.",
-        headSha: plan.head,
-        treeSha: plan.tree,
-      };
-    }
-    if (config.autonomy === "auto_pr") {
-      return {
-        status: "needs_human",
-        message: `Review plan ready for ${plan.branch}${plan.stats ? ` (${plan.stats})` : ""}.`,
         headSha: plan.head,
         treeSha: plan.tree,
       };
@@ -411,6 +662,9 @@ function defaultIntegratePr(db: Database): NonNullable<FactoryEngineDeps["integr
       title: plan.title,
       body: plan.body,
     };
+    if (config.autonomy === "auto_pr") {
+      return publishAutoPr(db, tracker, latest, plan, approvalPayload);
+    }
     const after = await reviews.approve(tracker, approvalPayload);
     return mapPrStatusOutcome(after, plan.head, plan.tree);
   };
@@ -466,9 +720,12 @@ export class FactoryEngine {
   readonly pool = new ProviderPool();
   private readonly activeVerifies = new Map<number, AbortController>();
   private readonly activeVerifyMeta = new Map<number, ActiveVerifyMeta>();
+  private readonly backgroundTasks = new Map<number, Promise<void>>();
   private readonly lastUsageRefreshByWorkspace = new Map<Workspace, number>();
   private readonly spendTodayByWorkspace = new Map<Workspace, number>();
   private tickPromise: Promise<FactoryTickStats> | null = null;
+  private retickRequested = false;
+  private readonly syncStages: boolean;
   private readonly pollThreadsFn: typeof readT3ThreadStates;
   private readonly launchImplementFn: NonNullable<FactoryEngineDeps["launchImplement"]>;
   private readonly launchReviewFn: NonNullable<FactoryEngineDeps["launchReview"]>;
@@ -482,6 +739,7 @@ export class FactoryEngine {
     private readonly db: Database,
     private readonly deps: FactoryEngineDeps = {},
   ) {
+    this.syncStages = deps.syncStages ?? false;
     this.pollThreadsFn = deps.pollThreads ?? readT3ThreadStates;
     this.launchImplementFn = deps.launchImplement ?? defaultLaunchImplement;
     this.launchReviewFn = deps.launchReview ?? defaultLaunchReview;
@@ -490,6 +748,21 @@ export class FactoryEngine {
     this.integratePrFn = deps.integratePr ?? defaultIntegratePr(db);
     this.deconflictPrFn = deps.deconflictPr ?? defaultDeconflictPr(db);
     this.stopSessionsFn = deps.stopSessions ?? defaultStopSessions;
+  }
+
+  async waitForIdle(): Promise<void> {
+    while (this.tickPromise || this.backgroundTasks.size > 0) {
+      const pending: Promise<unknown>[] = [];
+      if (this.tickPromise) pending.push(this.tickPromise.catch(() => {}));
+      for (const task of this.backgroundTasks.values()) pending.push(task.catch(() => {}));
+      await Promise.allSettled(pending);
+    }
+  }
+
+  shutdown(): void {
+    for (const controller of this.activeVerifies.values()) {
+      controller.abort();
+    }
   }
 
   private now(): number {
@@ -577,9 +850,262 @@ export class FactoryEngine {
     run: FactoryRun,
     patch: FactoryRunPatch,
   ): FactoryRun | null {
-    const leased = tracker.leaseFactoryRun(run.id, DEFAULT_LEASE_MS, ["running"]);
-    if (!leased || leased.threadId !== run.threadId) return null;
-    return tracker.updateFactoryRun(leased.id, patch, leased.leaseUntil);
+    if (!run.threadId) return null;
+    return transaction(this.db, () => {
+      const currentRow = this.db
+        .prepare(`${SELECT_SCOPED_RUN} AND p.workspace=? AND r.id=?`)
+        .get(tracker.space, run.id);
+      if (!currentRow) return null;
+      const current = scopedRunFromRow(currentRow).run;
+      if (current.status !== "running" || current.threadId !== run.threadId) return null;
+
+      const next: FactoryRun = {
+        ...current,
+        stage: patch.stage !== undefined ? patch.stage : current.stage,
+        attempt: patch.attempt !== undefined ? patch.attempt : current.attempt,
+        maxAttempts: patch.maxAttempts !== undefined ? patch.maxAttempts : current.maxAttempts,
+        status: patch.status !== undefined ? patch.status : current.status,
+        provider: patch.provider !== undefined ? patch.provider : current.provider,
+        model: patch.model !== undefined ? patch.model : current.model,
+        threadId: patch.threadId !== undefined ? patch.threadId : current.threadId,
+        branch: patch.branch !== undefined ? patch.branch : current.branch,
+        worktreePath: patch.worktreePath !== undefined ? patch.worktreePath : current.worktreePath,
+        baseSha: patch.baseSha !== undefined ? patch.baseSha : current.baseSha,
+        headSha: patch.headSha !== undefined ? patch.headSha : current.headSha,
+        treeSha: patch.treeSha !== undefined ? patch.treeSha : current.treeSha,
+        leaseUntil: patch.leaseUntil !== undefined ? patch.leaseUntil : current.leaseUntil,
+        nextRetryAt: patch.nextRetryAt !== undefined ? patch.nextRetryAt : current.nextRetryAt,
+        costUsd: patch.costUsd !== undefined ? patch.costUsd : current.costUsd,
+        summary: patch.summary !== undefined ? patch.summary : current.summary,
+        error: patch.error !== undefined ? patch.error : current.error,
+        startedAt: patch.startedAt !== undefined ? patch.startedAt : current.startedAt,
+        finishedAt: patch.finishedAt !== undefined ? patch.finishedAt : current.finishedAt,
+      };
+
+      const result = this.db
+        .prepare(
+          `UPDATE factory_runs
+           SET stage=?,attempt=?,maxAttempts=?,status=?,provider=?,model=?,threadId=?,
+               branch=?,worktreePath=?,baseSha=?,headSha=?,treeSha=?,leaseUntil=?,nextRetryAt=?,
+               costUsd=?,summary=?,error=?,startedAt=?,finishedAt=?
+           WHERE id=? AND status='running' AND threadId=?`,
+        )
+        .run(
+          next.stage,
+          next.attempt,
+          next.maxAttempts,
+          next.status,
+          next.provider,
+          next.model,
+          next.threadId,
+          next.branch,
+          next.worktreePath,
+          next.baseSha,
+          next.headSha,
+          next.treeSha,
+          next.leaseUntil,
+          next.nextRetryAt,
+          next.costUsd,
+          next.summary,
+          next.error,
+          next.startedAt,
+          next.finishedAt,
+          run.id,
+          run.threadId,
+        );
+      if (!result.changes) return null;
+      tracker.touch();
+      const updatedRow = this.db
+        .prepare(`${SELECT_SCOPED_RUN} AND p.workspace=? AND r.id=?`)
+        .get(tracker.space, run.id);
+      return updatedRow ? scopedRunFromRow(updatedRow).run : null;
+    });
+  }
+
+  private releaseResolvingGroup(tracker: Tracker, key: string, completed: boolean): void {
+    const nowIso = this.nowIso();
+    const message = completed
+      ? `T3 finished working on ${key}. Review this PR before publishing.`
+      : `Conflict resolution on ${key} stopped. Check T3 before reviewing.`;
+    transaction(this.db, () => {
+      const group = this.db
+        .prepare(
+          "UPDATE pull_requests SET status='Needs attention',message=?,resolvingKey=NULL WHERE resolvingKey=? RETURNING key",
+        )
+        .all(message, key) as { key: unknown }[];
+      if (!group.length) return;
+      const defaultReviewer = tracker.settings().name || "You";
+      for (const row of group) {
+        const affectedKey = String(row.key);
+        if (completed && affectedKey === key) continue;
+        const affected = tracker.get(affectedKey);
+        if (affected.status !== "In progress" || affected.archived || closed(affected)) continue;
+        const reviewer = affected.reviewer || defaultReviewer;
+        this.db
+          .prepare(
+            "UPDATE issues SET status='In review',agent=NULL,reviewer=?,version=version+1,updated=? WHERE key=?",
+          )
+          .run(reviewer, nowIso, affectedKey);
+        this.db
+          .prepare("INSERT INTO alerts(key,message,time) VALUES(?,?,?)")
+          .run(affectedKey, `${affectedKey} · ${message}`, nowIso);
+        this.db
+          .prepare("INSERT INTO events(key,actor,kind,body,time) VALUES(?,'Factory','changed',?,?)")
+          .run(affectedKey, `Moved to In review: ${message}`, nowIso);
+      }
+      tracker.touch();
+    });
+  }
+
+  private hasFreshPassedVerify(issueKey: string): boolean {
+    const latestWorkId = Number(
+      this.db
+        .prepare(
+          "SELECT coalesce(max(id),0) AS id FROM factory_runs WHERE issueKey=? AND stage IN ('implement','deconflict')",
+        )
+        .get(issueKey)?.id ?? 0,
+    );
+    const latestPassedVerifyId = Number(
+      this.db
+        .prepare(
+          "SELECT coalesce(max(id),0) AS id FROM factory_runs WHERE issueKey=? AND stage='verify' AND status='passed'",
+        )
+        .get(issueKey)?.id ?? 0,
+    );
+    return latestPassedVerifyId > latestWorkId;
+  }
+
+  private hasFreshPassedReview(issueKey: string): boolean {
+    const latestPreReviewId = Number(
+      this.db
+        .prepare(
+          "SELECT coalesce(max(id),0) AS id FROM factory_runs WHERE issueKey=? AND stage IN ('implement','deconflict','verify')",
+        )
+        .get(issueKey)?.id ?? 0,
+    );
+    const latestPassedReviewId = Number(
+      this.db
+        .prepare(
+          "SELECT coalesce(max(id),0) AS id FROM factory_runs WHERE issueKey=? AND stage='review' AND status='passed'",
+        )
+        .get(issueKey)?.id ?? 0,
+    );
+    return latestPassedReviewId > latestPreReviewId;
+  }
+
+  private rerouteIntegrateRun(
+    tracker: Tracker,
+    leased: FactoryRun,
+    issue: Issue,
+    config: FactoryConfig,
+    targetStage: "verify" | "review",
+    reason: string,
+    stats: FactoryTickStats,
+    mutated: Set<Workspace>,
+  ): void {
+    const canceled = tracker.updateFactoryRun(
+      leased.id,
+      {
+        status: "canceled",
+        leaseUntil: 0,
+        nextRetryAt: null,
+        finishedAt: this.nowIso(),
+        summary: reason,
+        error: null,
+      },
+      leased.leaseUntil,
+    );
+    if (!canceled) return;
+    this.insertFollowUpRun(tracker, {
+      issueKey: issue.key,
+      stage: targetStage,
+      attempt: Math.min(leased.attempt, config.maxAttempts),
+      maxAttempts: config.maxAttempts,
+      provider: leased.provider,
+      model: leased.model,
+      threadId: leased.threadId,
+      branch: leased.branch,
+      worktreePath: leased.worktreePath,
+      baseSha: leased.baseSha,
+      headSha: leased.headSha,
+      treeSha: leased.treeSha,
+    });
+    stats.advanced++;
+    mutated.add(tracker.space);
+  }
+
+  private async resolveVerifyWorktree(
+    tracker: Tracker,
+    run: FactoryRun,
+    issue: Issue,
+  ): Promise<string | null> {
+    const projectPath = tracker.project(issue.project).path?.trim() || null;
+    const forbiddenPaths = new Set<string>();
+    let projectRoot: string | null = null;
+    if (projectPath) {
+      forbiddenPaths.add(resolve(projectPath));
+      try {
+        forbiddenPaths.add(await realpath(projectPath));
+      } catch {}
+      try {
+        projectRoot = await repoRoot(projectPath);
+        forbiddenPaths.add(resolve(projectRoot));
+        try {
+          forbiddenPaths.add(await realpath(projectRoot));
+        } catch {}
+      } catch {
+        projectRoot = null;
+      }
+    }
+
+    let candidate = run.worktreePath?.trim() || null;
+    if (!candidate) {
+      const branch = run.branch?.trim() || session(tracker, issue.key)?.branch?.trim() || null;
+      if (branch && projectRoot) {
+        try {
+          candidate =
+            (
+              await git(projectRoot, "for-each-ref", "--format=%(worktreepath)", `refs/heads/${branch}`)
+            ).trim() || null;
+        } catch {
+          candidate = null;
+        }
+      }
+    }
+    if (!candidate) return null;
+
+    if (forbiddenPaths.size > 0) {
+      const normalizedCandidate = resolve(candidate);
+      if (forbiddenPaths.has(normalizedCandidate)) return null;
+      try {
+        const realCandidate = await realpath(candidate);
+        if (forbiddenPaths.has(realCandidate)) return null;
+      } catch {}
+    }
+    return candidate;
+  }
+
+  private async runStageTasks(
+    tasks: readonly { runId: number; workspace: Workspace; execute: () => Promise<void> }[],
+  ): Promise<void> {
+    if (!tasks.length) return;
+    if (this.syncStages) {
+      await Promise.allSettled(tasks.map((task) => task.execute()));
+      return;
+    }
+    for (const task of tasks) {
+      const promise = (async () => {
+        try {
+          await task.execute();
+        } catch {
+          // Stage tasks record their own errors and transitions.
+        } finally {
+          this.backgroundTasks.delete(task.runId);
+          this.deps.onChange?.(task.workspace);
+        }
+      })();
+      this.backgroundTasks.set(task.runId, promise);
+    }
   }
 
   private recordAlert(tracker: Tracker, key: string, message: string): void {
@@ -788,6 +1314,33 @@ export class FactoryEngine {
     return probe.waitUntil ?? new Date(nowMs + FALLBACK_COOLDOWN_MS).toISOString();
   }
 
+  private computeReviewCooldownRetryAt(
+    implementSelection: string,
+    config: FactoryConfig,
+    nowMs: number,
+  ): string {
+    const implementProvider = splitModelSelection(implementSelection).provider;
+    const implementFamily = implementProvider ? providerFamily(implementProvider) : null;
+    const reviewCandidates: string[] = [];
+    if (config.reviewModel) reviewCandidates.push(config.reviewModel);
+    for (const entry of config.providerPool) {
+      const entryProvider = splitModelSelection(entry).provider;
+      if (!entryProvider) continue;
+      if (implementFamily !== null && providerFamily(entryProvider) === implementFamily) continue;
+      reviewCandidates.push(entry);
+    }
+    const probe = this.pool.select({
+      pool: reviewCandidates,
+      activeByProvider: new Map(),
+      now: nowMs,
+    });
+    if (probe.waitUntil) {
+      const waitMs = Date.parse(probe.waitUntil);
+      if (Number.isFinite(waitMs) && waitMs > nowMs) return probe.waitUntil;
+    }
+    return new Date(nowMs + FALLBACK_COOLDOWN_MS).toISOString();
+  }
+
   private recordProviderLimit(
     tracker: Tracker,
     run: FactoryRun,
@@ -801,13 +1354,16 @@ export class FactoryEngine {
     deferredThisTick: Set<number>,
     expectedLeaseUntil?: number,
     clearThreadId = false,
+    computeRetryAt?: () => string,
   ): boolean {
     if (provider) {
       const resetsAt = this.providerResetsAt(provider, nowMs);
       if (kind === "Rate limited") this.pool.markRateLimited(provider, resetsAt, nowMs);
       else this.pool.markOutOfCredits(provider, resetsAt, nowMs);
     }
-    const nextRetryAt = this.computeCooldownRetryAt(config, issue, nowMs);
+    const nextRetryAt = computeRetryAt
+      ? computeRetryAt()
+      : this.computeCooldownRetryAt(config, issue, nowMs);
     const patch: FactoryRunPatch = {
       status: "retry_wait",
       leaseUntil: 0,
@@ -900,15 +1456,35 @@ export class FactoryEngine {
 
   async tick(): Promise<FactoryTickStats> {
     if (this.tickPromise) return this.tickPromise;
-    this.tickPromise = this.runTick().finally(() => {
+    const execute = async (): Promise<FactoryTickStats> => {
+      let stats = await this.runTick();
+      while (this.retickRequested) {
+        this.retickRequested = false;
+        stats = await this.runTick();
+      }
+      return stats;
+    };
+    this.tickPromise = execute().finally(() => {
       this.tickPromise = null;
     });
     return this.tickPromise;
   }
 
-  private async triggerTick(): Promise<void> {
-    if (this.tickPromise) await this.tickPromise.catch(() => {});
-    await this.tick();
+  private requestTick(): Promise<FactoryTickStats> {
+    if (this.tickPromise) {
+      this.retickRequested = true;
+      return this.tickPromise;
+    }
+    return this.tick();
+  }
+
+  private async triggerActionTick(): Promise<void> {
+    if (this.syncStages) {
+      if (this.tickPromise) await this.tickPromise.catch(() => {});
+      await this.tick();
+      return;
+    }
+    void this.requestTick().catch(() => {});
   }
 
   private async runTick(): Promise<FactoryTickStats> {
@@ -954,7 +1530,7 @@ export class FactoryEngine {
       .map(scopedRunFromRow);
 
     for (const { workspace, run } of expired) {
-      if (this.activeVerifies.has(run.id)) continue;
+      if (this.activeVerifies.has(run.id) || this.backgroundTasks.has(run.id)) continue;
       const tracker = new Tracker(this.db, workspace);
       const issue = tracker.get(run.issueKey);
       if (closed(issue) || issue.archived) {
@@ -970,6 +1546,7 @@ export class FactoryEngine {
           run.leaseUntil,
         );
         if (canceled) {
+          if (run.stage === "deconflict") this.releaseResolvingGroup(tracker, issue.key, false);
           stats.reconciled++;
           mutated.add(workspace);
         }
@@ -988,6 +1565,7 @@ export class FactoryEngine {
           run.leaseUntil,
         );
         if (escalated) {
+          if (run.stage === "deconflict") this.releaseResolvingGroup(tracker, issue.key, false);
           this.recordAlert(tracker, issue.key, `Factory ${run.stage} lease expired`);
           stats.reconciled++;
           mutated.add(workspace);
@@ -1005,6 +1583,7 @@ export class FactoryEngine {
           run.leaseUntil,
         );
         if (recovered) {
+          if (run.stage === "deconflict") this.releaseResolvingGroup(tracker, issue.key, false);
           stats.reconciled++;
           mutated.add(workspace);
         }
@@ -1059,11 +1638,27 @@ export class FactoryEngine {
 
     const nowMs = this.now();
     const nowIso = new Date(nowMs).toISOString();
+    const deletedThreadIds = (pollResult as { deletedThreadIds?: ReadonlySet<string> }).deletedThreadIds;
 
     for (const { workspace, run } of running) {
       if (!run.threadId) continue;
-      const snapshot = pollResult.threads.get(run.threadId);
-      if (!snapshot) continue;
+      const isDeleted = Boolean(deletedThreadIds?.has(run.threadId));
+      let snapshot = pollResult.threads.get(run.threadId);
+      if (!snapshot || isDeleted) {
+        const startedMs = Date.parse(run.startedAt ?? run.createdAt);
+        const graceElapsed = Number.isFinite(startedMs) && nowMs - startedMs >= MISSING_THREAD_GRACE_MS;
+        if (!isDeleted && !graceElapsed) continue;
+        snapshot = {
+          threadId: run.threadId,
+          status: "Stopped",
+          branch: run.branch,
+          pendingRequestCount: 0,
+          updatedAt: nowIso,
+          error: isDeleted
+            ? "T3 thread was deleted before completion."
+            : "T3 thread missing from T3 state after grace period.",
+        };
+      }
 
       const tracker = new Tracker(this.db, workspace);
       const issue = tracker.get(run.issueKey);
@@ -1078,6 +1673,7 @@ export class FactoryEngine {
             error: "Issue closed while running.",
           })
         ) {
+          if (run.stage === "deconflict") this.releaseResolvingGroup(tracker, issue.key, false);
           stats.reconciled++;
           mutated.add(workspace);
         }
@@ -1098,7 +1694,8 @@ export class FactoryEngine {
         if (!passed) continue;
         if (passed.provider) this.pool.markSuccess(passed.provider, nowMs);
         this.syncResolutionSession(issue.key, run.threadId, "completed", null);
-        this.advanceAfterPass(tracker, issue, passed, config, { branch });
+        if (passed.stage === "deconflict") this.releaseResolvingGroup(tracker, issue.key, true);
+        this.advanceAfterPass(tracker, tracker.get(issue.key), passed, config, { branch });
         stats.reconciled++;
         stats.advanced++;
         mutated.add(workspace);
@@ -1123,6 +1720,7 @@ export class FactoryEngine {
         );
         if (updated) {
           this.syncResolutionSession(issue.key, run.threadId, snapshot.status, snapshot.error);
+          if (run.stage === "deconflict") this.releaseResolvingGroup(tracker, issue.key, false);
           stats.reconciled++;
         }
         continue;
@@ -1140,6 +1738,7 @@ export class FactoryEngine {
           })
         ) {
           this.syncResolutionSession(issue.key, run.threadId, "Waiting for input", snapshot.error);
+          if (run.stage === "deconflict") this.releaseResolvingGroup(tracker, issue.key, false);
           this.recordAlert(tracker, issue.key, message);
           stats.reconciled++;
           mutated.add(workspace);
@@ -1161,6 +1760,7 @@ export class FactoryEngine {
           });
           if (updated) {
             this.syncResolutionSession(issue.key, run.threadId, snapshot.status, snapshot.error);
+            if (run.stage === "deconflict") this.releaseResolvingGroup(tracker, issue.key, false);
             deferredThisTick.add(updated.id);
             stats.reconciled++;
             mutated.add(workspace);
@@ -1175,6 +1775,7 @@ export class FactoryEngine {
           });
           if (updated) {
             this.syncResolutionSession(issue.key, run.threadId, snapshot.status, snapshot.error);
+            if (run.stage === "deconflict") this.releaseResolvingGroup(tracker, issue.key, false);
             this.transitionIssueToReview(tracker, issue.key, message, message);
             stats.reconciled++;
             mutated.add(workspace);
@@ -1283,10 +1884,14 @@ export class FactoryEngine {
             },
             leased.leaseUntil,
           );
+          if (leased.stage === "deconflict") {
+            this.releaseResolvingGroup(tracker, issue.key, false);
+          }
           mutated.add(tracker.space);
         }
         continue;
       }
+      if (issue.assignee !== "AI") continue;
       const config = state.configFor(issue.project);
       if (requireRunningMode ? config.mode !== "running" : config.mode === "paused") continue;
       candidates.push({ run, issue, config });
@@ -1302,12 +1907,9 @@ export class FactoryEngine {
   ): Promise<void> {
     const nowMs = this.now();
     const tasks: Array<{
+      runId: number;
       workspace: Workspace;
-      tracker: Tracker;
-      run: FactoryRun;
-      issue: Issue;
-      config: FactoryConfig;
-      cwd: string;
+      execute: () => Promise<void>;
     }> = [];
 
     for (const workspace of workspaces) {
@@ -1338,124 +1940,139 @@ export class FactoryEngine {
         state.activeIssueKeys.add(issue.key);
         mutated.add(workspace);
         tasks.push({
+          runId: leased.id,
           workspace,
-          tracker,
-          run: leased,
-          issue,
-          config,
-          cwd: leased.worktreePath ?? tracker.project(issue.project).path ?? "",
+          execute: async () => {
+            const taskStats: FactoryTickStats = this.syncStages
+              ? stats
+              : { reconciled: 0, advanced: 0, dispatched: 0, integrated: 0, errors: [] };
+            const taskMutated = this.syncStages ? mutated : new Set<Workspace>();
+            const command = config.verifyCommand.trim();
+            if (!command) {
+              const passed = tracker.updateFactoryRun(
+                leased.id,
+                {
+                  status: "passed",
+                  leaseUntil: 0,
+                  finishedAt: this.nowIso(),
+                  summary: "No verify command configured.",
+                },
+                leased.leaseUntil,
+              );
+              if (passed) {
+                this.advanceAfterPass(tracker, issue, passed, config);
+                taskStats.advanced++;
+                taskMutated.add(workspace);
+              }
+              return;
+            }
+
+            const controller = new AbortController();
+            this.activeVerifies.set(leased.id, controller);
+            this.activeVerifyMeta.set(leased.id, {
+              workspace,
+              project: issue.project,
+              issueKey: issue.key,
+            });
+
+            let cwd: string | null;
+            let result: VerifyResult;
+            try {
+              cwd = await this.resolveVerifyWorktree(tracker, leased, issue);
+              if (!cwd) {
+                this.escalateRun(
+                  tracker,
+                  leased,
+                  issue,
+                  "No isolated worktree found for verification",
+                  taskStats,
+                  taskMutated,
+                );
+                return;
+              }
+              result = await this.runVerifyFn({ cwd, command, signal: controller.signal });
+            } catch (error) {
+              if (controller.signal.aborted) {
+                tracker.updateFactoryRun(
+                  leased.id,
+                  {
+                    status: "canceled",
+                    leaseUntil: 0,
+                    finishedAt: this.nowIso(),
+                    error: "Verification aborted.",
+                  },
+                  leased.leaseUntil,
+                );
+                taskMutated.add(workspace);
+                return;
+              }
+              const message = errorMessage(error);
+              taskStats.errors.push(`Verify (${issue.key}): ${message}`);
+              this.escalateRun(tracker, leased, issue, message, taskStats, taskMutated);
+              return;
+            } finally {
+              this.activeVerifies.delete(leased.id);
+              this.activeVerifyMeta.delete(leased.id);
+            }
+
+            if (result.ok) {
+              const passed = tracker.updateFactoryRun(
+                leased.id,
+                {
+                  status: "passed",
+                  leaseUntil: 0,
+                  nextRetryAt: null,
+                  worktreePath: cwd,
+                  finishedAt: this.nowIso(),
+                  error: null,
+                  summary: formatVerifySummary(result),
+                },
+                leased.leaseUntil,
+              );
+              if (passed) {
+                this.advanceAfterPass(tracker, issue, passed, config, { worktreePath: cwd });
+                taskStats.advanced++;
+                taskMutated.add(workspace);
+              }
+              return;
+            }
+
+            if (result.aborted) {
+              tracker.updateFactoryRun(
+                leased.id,
+                {
+                  status: "canceled",
+                  leaseUntil: 0,
+                  finishedAt: this.nowIso(),
+                  error: "Verification aborted.",
+                },
+                leased.leaseUntil,
+              );
+              taskMutated.add(workspace);
+              return;
+            }
+
+            const fallback = result.timedOut
+              ? "Verification command timed out."
+              : `Verification failed with exit code ${result.exitCode ?? "unknown"}.`;
+            const tail = trimFailureTail(result.outputTail, fallback);
+            this.retryImplementOrEscalate(
+              tracker,
+              leased,
+              issue,
+              tail,
+              taskStats,
+              taskMutated,
+              { worktreePath: cwd },
+              cwd,
+              `Verification failed after ${leased.attempt} attempts`,
+            );
+          },
         });
       }
     }
 
-    if (!tasks.length) return;
-
-    await Promise.allSettled(
-      tasks.map(async ({ workspace, tracker, run, issue, config, cwd }) => {
-        const command = config.verifyCommand.trim();
-        if (!command) {
-          const passed = tracker.updateFactoryRun(
-            run.id,
-            {
-              status: "passed",
-              leaseUntil: 0,
-              finishedAt: this.nowIso(),
-              summary: "No verify command configured.",
-            },
-            run.leaseUntil,
-          );
-          if (passed) {
-            this.advanceAfterPass(tracker, issue, passed, config);
-            stats.advanced++;
-            mutated.add(workspace);
-          }
-          return;
-        }
-
-        const controller = new AbortController();
-        this.activeVerifies.set(run.id, controller);
-        this.activeVerifyMeta.set(run.id, { workspace, project: issue.project, issueKey: issue.key });
-
-        let result: VerifyResult;
-        try {
-          result = await this.runVerifyFn({ cwd, command, signal: controller.signal });
-        } catch (error) {
-          if (controller.signal.aborted) {
-            tracker.updateFactoryRun(
-              run.id,
-              {
-                status: "canceled",
-                leaseUntil: 0,
-                finishedAt: this.nowIso(),
-                error: "Verification aborted.",
-              },
-              run.leaseUntil,
-            );
-            mutated.add(workspace);
-            return;
-          }
-          const message = errorMessage(error);
-          stats.errors.push(`Verify (${issue.key}): ${message}`);
-          this.escalateRun(tracker, run, issue, message, stats, mutated);
-          return;
-        } finally {
-          this.activeVerifies.delete(run.id);
-          this.activeVerifyMeta.delete(run.id);
-        }
-
-        if (result.ok) {
-          const passed = tracker.updateFactoryRun(
-            run.id,
-            {
-              status: "passed",
-              leaseUntil: 0,
-              nextRetryAt: null,
-              finishedAt: this.nowIso(),
-              error: null,
-              summary: formatVerifySummary(result),
-            },
-            run.leaseUntil,
-          );
-          if (passed) {
-            this.advanceAfterPass(tracker, issue, passed, config);
-            stats.advanced++;
-            mutated.add(workspace);
-          }
-          return;
-        }
-
-        if (result.aborted) {
-          tracker.updateFactoryRun(
-            run.id,
-            {
-              status: "canceled",
-              leaseUntil: 0,
-              finishedAt: this.nowIso(),
-              error: "Verification aborted.",
-            },
-            run.leaseUntil,
-          );
-          mutated.add(workspace);
-          return;
-        }
-
-        const fallback = result.timedOut
-          ? "Verification command timed out."
-          : `Verification failed with exit code ${result.exitCode ?? "unknown"}.`;
-        const tail = trimFailureTail(result.outputTail, fallback);
-        this.retryImplementOrEscalate(
-          tracker,
-          run,
-          issue,
-          tail,
-          stats,
-          mutated,
-          {},
-          run.worktreePath,
-          `Verification failed after ${run.attempt} attempts`,
-        );
-      }),
-    );
+    await this.runStageTasks(tasks);
   }
 
   private async executeReviewRuns(
@@ -1466,12 +2083,9 @@ export class FactoryEngine {
   ): Promise<void> {
     const nowMs = this.now();
     const tasks: Array<{
+      runId: number;
       workspace: Workspace;
-      tracker: Tracker;
-      run: FactoryRun;
-      issue: Issue;
-      config: FactoryConfig;
-      selection: string;
+      execute: () => Promise<void>;
     }> = [];
 
     for (const workspace of workspaces) {
@@ -1517,9 +2131,10 @@ export class FactoryEngine {
         if (!reviewSelection) {
           tracker.updateFactoryRun(run.id, {
             status: "retry_wait",
-            nextRetryAt: this.computeCooldownRetryAt(config, issue, nowMs),
+            nextRetryAt: this.computeReviewCooldownRetryAt(implementSelection, config, nowMs),
             error: "Review model provider is in cooldown.",
           });
+          deferredThisTick.add(run.id);
           mutated.add(workspace);
           continue;
         }
@@ -1542,109 +2157,121 @@ export class FactoryEngine {
         state.activeByProject.set(issue.project, activeProj + 1);
         state.activeIssueKeys.add(issue.key);
         mutated.add(workspace);
-        tasks.push({ workspace, tracker, run: tagged, issue, config, selection: reviewSelection });
+        tasks.push({
+          runId: tagged.id,
+          workspace,
+          execute: async () => {
+            const taskStats: FactoryTickStats = this.syncStages
+              ? stats
+              : { reconciled: 0, advanced: 0, dispatched: 0, integrated: 0, errors: [] };
+            const taskMutated = this.syncStages ? mutated : new Set<Workspace>();
+            const taskDeferred = this.syncStages ? deferredThisTick : new Set<number>();
+            const { provider, model } = splitModelSelection(reviewSelection);
+            let inspected: Snapshot | null = null;
+            try {
+              const project = tracker.project(issue.project);
+              const current = session(tracker, issue.key);
+              if (project.path && (current || this.deps.inspectWorktree)) {
+                const targetSession: Session = current ?? {
+                  model: reviewSelection,
+                  key: issue.key,
+                  thread: tagged.threadId,
+                  branch: tagged.branch ?? "",
+                  started: tagged.createdAt,
+                  status: "completed",
+                  link: null,
+                };
+                inspected = await this.inspectWorktreeFn(project.path, issue, targetSession);
+              }
+              const outcome = await this.launchReviewFn(tracker, tagged, reviewSelection, inspected);
+              const metaPatch: FactoryRunPatch = {
+                provider: provider || tagged.provider,
+                model: model || tagged.model,
+                threadId: outcome.threadId ?? tagged.threadId,
+                costUsd: outcome.costUsd ?? tagged.costUsd,
+              };
+
+              if (outcome.ok) {
+                if (provider) this.pool.markSuccess(provider, this.now());
+                const passed = tracker.updateFactoryRun(
+                  tagged.id,
+                  {
+                    ...metaPatch,
+                    status: "passed",
+                    leaseUntil: 0,
+                    nextRetryAt: null,
+                    baseSha: inspected?.base ?? tagged.baseSha,
+                    headSha: inspected?.head ?? tagged.headSha,
+                    treeSha: inspected?.tree ?? tagged.treeSha,
+                    worktreePath: inspected?.worktree || tagged.worktreePath,
+                    finishedAt: this.nowIso(),
+                    error: null,
+                    summary: outcome.summary,
+                  },
+                  tagged.leaseUntil,
+                );
+                if (passed) {
+                  this.advanceAfterPass(tracker, issue, passed, config, {
+                    worktreePath: inspected?.worktree || passed.worktreePath,
+                    baseSha: inspected?.base ?? passed.baseSha,
+                    headSha: inspected?.head ?? passed.headSha,
+                    treeSha: inspected?.tree ?? passed.treeSha,
+                  });
+                  taskStats.advanced++;
+                  taskMutated.add(workspace);
+                }
+                return;
+              }
+
+              const findings = trimFailureTail(outcome.summary, "Automated review requested changes.");
+              if (outcome.escalate) {
+                this.escalateRun(tracker, tagged, issue, findings, taskStats, taskMutated, metaPatch);
+                return;
+              }
+              this.retryImplementOrEscalate(
+                tracker,
+                tagged,
+                issue,
+                findings,
+                taskStats,
+                taskMutated,
+                metaPatch,
+                inspected?.worktree || tagged.worktreePath,
+              );
+            } catch (error) {
+              const message = errorMessage(error);
+              const classified = normalizeT3Status("failed", 0, message);
+              if (
+                provider &&
+                (classified.status === "Rate limited" || classified.status === "Out of credits")
+              ) {
+                const limitNow = this.now();
+                this.recordProviderLimit(
+                  tracker,
+                  tagged,
+                  issue,
+                  config,
+                  provider,
+                  classified.status,
+                  message,
+                  limitNow,
+                  taskMutated,
+                  taskDeferred,
+                  tagged.leaseUntil,
+                  false,
+                  () => this.computeReviewCooldownRetryAt(implementSelection, config, limitNow),
+                );
+                return;
+              }
+              taskStats.errors.push(`Review (${issue.key}): ${message}`);
+              this.escalateRun(tracker, tagged, issue, message, taskStats, taskMutated);
+            }
+          },
+        });
       }
     }
 
-    if (!tasks.length) return;
-
-    await Promise.allSettled(
-      tasks.map(async ({ workspace, tracker, run, issue, config, selection }) => {
-        const { provider, model } = splitModelSelection(selection);
-        let inspected: Snapshot | null = null;
-        try {
-          const project = tracker.project(issue.project);
-          const current = session(tracker, issue.key);
-          if (project.path && (current || this.deps.inspectWorktree)) {
-            const targetSession: Session = current ?? {
-              model: selection,
-              key: issue.key,
-              thread: run.threadId,
-              branch: run.branch ?? "",
-              started: run.createdAt,
-              status: "completed",
-              link: null,
-            };
-            inspected = await this.inspectWorktreeFn(project.path, issue, targetSession);
-          }
-          const outcome = await this.launchReviewFn(tracker, run, selection);
-          const metaPatch: FactoryRunPatch = {
-            provider: provider || run.provider,
-            model: model || run.model,
-            threadId: outcome.threadId ?? run.threadId,
-            costUsd: outcome.costUsd ?? run.costUsd,
-          };
-
-          if (outcome.ok) {
-            if (provider) this.pool.markSuccess(provider, this.now());
-            const passed = tracker.updateFactoryRun(
-              run.id,
-              {
-                ...metaPatch,
-                status: "passed",
-                leaseUntil: 0,
-                nextRetryAt: null,
-                baseSha: inspected?.base ?? run.baseSha,
-                headSha: inspected?.head ?? run.headSha,
-                treeSha: inspected?.tree ?? run.treeSha,
-                worktreePath: inspected?.worktree || run.worktreePath,
-                finishedAt: this.nowIso(),
-                error: null,
-                summary: outcome.summary,
-              },
-              run.leaseUntil,
-            );
-            if (passed) {
-              this.advanceAfterPass(tracker, issue, passed, config, {
-                worktreePath: inspected?.worktree || passed.worktreePath,
-                baseSha: inspected?.base ?? passed.baseSha,
-                headSha: inspected?.head ?? passed.headSha,
-                treeSha: inspected?.tree ?? passed.treeSha,
-              });
-              stats.advanced++;
-              mutated.add(workspace);
-            }
-            return;
-          }
-
-          const findings = trimFailureTail(outcome.summary, "Automated review requested changes.");
-          this.retryImplementOrEscalate(
-            tracker,
-            run,
-            issue,
-            findings,
-            stats,
-            mutated,
-            metaPatch,
-            inspected?.worktree || run.worktreePath,
-          );
-        } catch (error) {
-          const message = errorMessage(error);
-          const classified = normalizeT3Status("failed", 0, message);
-          if (
-            provider &&
-            (classified.status === "Rate limited" || classified.status === "Out of credits")
-          ) {
-            this.recordProviderLimit(
-              tracker,
-              run,
-              issue,
-              config,
-              provider,
-              classified.status,
-              message,
-              this.now(),
-              mutated,
-              deferredThisTick,
-              run.leaseUntil,
-            );
-            return;
-          }
-          stats.errors.push(`Review (${issue.key}): ${message}`);
-          this.escalateRun(tracker, run, issue, message, stats, mutated);
-        }
-      }),
-    );
+    await this.runStageTasks(tasks);
   }
 
   private async executeIntegrateRuns(
@@ -1655,11 +2282,9 @@ export class FactoryEngine {
   ): Promise<void> {
     const nowMs = this.now();
     const tasks: Array<{
+      runId: number;
       workspace: Workspace;
-      tracker: Tracker;
-      run: FactoryRun;
-      issue: Issue;
-      config: FactoryConfig;
+      execute: () => Promise<void>;
     }> = [];
 
     for (const workspace of workspaces) {
@@ -1683,6 +2308,45 @@ export class FactoryEngine {
           if (leased) this.escalateRun(tracker, leased, issue, IMPORTED_GUARD_MESSAGE, stats, mutated);
           continue;
         }
+        if (config.autonomy === "supervised") {
+          const leased = this.leaseRun(tracker, run, INTEGRATE_LEASE_MS);
+          if (leased) {
+            this.escalateRun(tracker, leased, issue, SUPERVISED_GUARD_MESSAGE, stats, mutated);
+          }
+          continue;
+        }
+        if (config.verifyCommand.trim().length > 0 && !this.hasFreshPassedVerify(issue.key)) {
+          const leased = this.leaseRun(tracker, run, INTEGRATE_LEASE_MS);
+          if (leased) {
+            this.rerouteIntegrateRun(
+              tracker,
+              leased,
+              issue,
+              config,
+              "verify",
+              "Verification required before integration.",
+              stats,
+              mutated,
+            );
+          }
+          continue;
+        }
+        if (config.reviewModel && !this.hasFreshPassedReview(issue.key)) {
+          const leased = this.leaseRun(tracker, run, INTEGRATE_LEASE_MS);
+          if (leased) {
+            this.rerouteIntegrateRun(
+              tracker,
+              leased,
+              issue,
+              config,
+              "review",
+              "Review required before integration.",
+              stats,
+              mutated,
+            );
+          }
+          continue;
+        }
         if (state.busyIntegrateProjects.has(issue.project)) continue;
         if (activeWorkspace >= state.workspaceCap) break;
         if (state.activeIssueKeys.has(issue.key)) continue;
@@ -1697,108 +2361,120 @@ export class FactoryEngine {
         state.activeByProject.set(issue.project, activeProj + 1);
         state.activeIssueKeys.add(issue.key);
         mutated.add(workspace);
-        tasks.push({ workspace, tracker, run: leased, issue, config });
+        tasks.push({
+          runId: leased.id,
+          workspace,
+          execute: async () => {
+            const taskStats: FactoryTickStats = this.syncStages
+              ? stats
+              : { reconciled: 0, advanced: 0, dispatched: 0, integrated: 0, errors: [] };
+            const taskMutated = this.syncStages ? mutated : new Set<Workspace>();
+            try {
+              const outcome = await this.integratePrFn(tracker, leased, config);
+              const nowAfter = this.now();
+              const shaPatch: FactoryRunPatch = {
+                headSha: outcome.headSha ?? leased.headSha,
+                treeSha: outcome.treeSha ?? leased.treeSha,
+              };
+
+              if (outcome.status === "merged") {
+                const passed = tracker.updateFactoryRun(
+                  leased.id,
+                  {
+                    ...shaPatch,
+                    status: "passed",
+                    leaseUntil: 0,
+                    nextRetryAt: null,
+                    finishedAt: new Date(nowAfter).toISOString(),
+                    error: null,
+                    summary: outcome.message,
+                  },
+                  leased.leaseUntil,
+                );
+                if (passed) {
+                  this.confirmIssueDone(tracker, issue.key, outcome.message);
+                  taskStats.integrated++;
+                  taskStats.advanced++;
+                  taskMutated.add(workspace);
+                }
+                return;
+              }
+
+              if (outcome.status === "waiting") {
+                const waited = tracker.updateFactoryRun(
+                  leased.id,
+                  {
+                    ...shaPatch,
+                    status: "retry_wait",
+                    leaseUntil: 0,
+                    nextRetryAt: new Date(nowAfter + INTEGRATE_WAIT_RETRY_MS).toISOString(),
+                    summary: outcome.message,
+                    error: null,
+                  },
+                  leased.leaseUntil,
+                );
+                if (waited) {
+                  taskStats.reconciled++;
+                  taskMutated.add(workspace);
+                }
+                return;
+              }
+
+              if (outcome.status === "dirty" && leased.attempt < leased.maxAttempts) {
+                const failed = tracker.updateFactoryRun(
+                  leased.id,
+                  {
+                    ...shaPatch,
+                    status: "failed",
+                    leaseUntil: 0,
+                    finishedAt: new Date(nowAfter).toISOString(),
+                    summary: outcome.message,
+                    error: outcome.message,
+                  },
+                  leased.leaseUntil,
+                );
+                if (failed) {
+                  this.insertFollowUpRun(tracker, {
+                    issueKey: issue.key,
+                    stage: "deconflict",
+                    attempt: leased.attempt + 1,
+                    maxAttempts: leased.maxAttempts,
+                    provider: leased.provider,
+                    model: leased.model,
+                    branch: leased.branch,
+                    worktreePath: leased.worktreePath,
+                    baseSha: leased.baseSha,
+                    headSha: shaPatch.headSha,
+                    treeSha: shaPatch.treeSha,
+                    summary: outcome.message,
+                    error: outcome.message,
+                  });
+                  taskStats.advanced++;
+                  taskMutated.add(workspace);
+                }
+                return;
+              }
+
+              this.escalateRun(
+                tracker,
+                leased,
+                issue,
+                outcome.message,
+                taskStats,
+                taskMutated,
+                shaPatch,
+              );
+            } catch (error) {
+              const message = errorMessage(error);
+              taskStats.errors.push(`Integrate (${issue.key}): ${message}`);
+              this.escalateRun(tracker, leased, issue, message, taskStats, taskMutated);
+            }
+          },
+        });
       }
     }
 
-    if (!tasks.length) return;
-
-    await Promise.allSettled(
-      tasks.map(async ({ workspace, tracker, run, issue, config }) => {
-        try {
-          const outcome = await this.integratePrFn(tracker, run, config);
-          const nowAfter = this.now();
-          const shaPatch: FactoryRunPatch = {
-            headSha: outcome.headSha ?? run.headSha,
-            treeSha: outcome.treeSha ?? run.treeSha,
-          };
-
-          if (outcome.status === "merged") {
-            const passed = tracker.updateFactoryRun(
-              run.id,
-              {
-                ...shaPatch,
-                status: "passed",
-                leaseUntil: 0,
-                nextRetryAt: null,
-                finishedAt: new Date(nowAfter).toISOString(),
-                error: null,
-                summary: outcome.message,
-              },
-              run.leaseUntil,
-            );
-            if (passed) {
-              this.confirmIssueDone(tracker, issue.key, outcome.message);
-              stats.integrated++;
-              stats.advanced++;
-              mutated.add(workspace);
-            }
-            return;
-          }
-
-          if (outcome.status === "waiting") {
-            const waited = tracker.updateFactoryRun(
-              run.id,
-              {
-                ...shaPatch,
-                status: "retry_wait",
-                leaseUntil: 0,
-                nextRetryAt: new Date(nowAfter + INTEGRATE_WAIT_RETRY_MS).toISOString(),
-                summary: outcome.message,
-                error: null,
-              },
-              run.leaseUntil,
-            );
-            if (waited) {
-              stats.reconciled++;
-              mutated.add(workspace);
-            }
-            return;
-          }
-
-          if (outcome.status === "dirty" && run.attempt < run.maxAttempts) {
-            const failed = tracker.updateFactoryRun(
-              run.id,
-              {
-                ...shaPatch,
-                status: "failed",
-                leaseUntil: 0,
-                finishedAt: new Date(nowAfter).toISOString(),
-                summary: outcome.message,
-                error: outcome.message,
-              },
-              run.leaseUntil,
-            );
-            if (failed) {
-              this.insertFollowUpRun(tracker, {
-                issueKey: issue.key,
-                stage: "deconflict",
-                attempt: run.attempt + 1,
-                maxAttempts: run.maxAttempts,
-                provider: run.provider,
-                model: run.model,
-                branch: run.branch,
-                worktreePath: run.worktreePath,
-                baseSha: run.baseSha,
-                headSha: shaPatch.headSha,
-                treeSha: shaPatch.treeSha,
-                summary: outcome.message,
-                error: outcome.message,
-              });
-              stats.advanced++;
-              mutated.add(workspace);
-            }
-            return;
-          }
-
-          this.escalateRun(tracker, run, issue, outcome.message, stats, mutated, shaPatch);
-        } catch (error) {
-          const message = errorMessage(error);
-          stats.errors.push(`Integrate (${issue.key}): ${message}`);
-          this.escalateRun(tracker, run, issue, message, stats, mutated);
-        }
-      }),
-    );
+    await this.runStageTasks(tasks);
   }
 
   private async dispatchQueuedRuns(
@@ -1989,6 +2665,7 @@ export class FactoryEngine {
                 run.leaseUntil,
                 true,
               );
+              if (run.stage === "deconflict") this.releaseResolvingGroup(tracker, issue.key, false);
               return;
             }
             stats.errors.push(`Dispatch (${issue.key}): ${message}`);
@@ -2005,8 +2682,10 @@ export class FactoryEngine {
                 },
                 run.leaseUntil,
               );
+              if (run.stage === "deconflict") this.releaseResolvingGroup(tracker, issue.key, false);
               mutated.add(workspace);
             } else {
+              if (run.stage === "deconflict") this.releaseResolvingGroup(tracker, issue.key, false);
               this.escalateRun(tracker, run, issue, message, stats, mutated);
             }
           }
@@ -2054,6 +2733,34 @@ export class FactoryEngine {
     });
   }
 
+  private async stopActiveIssueWork(tracker: Tracker, issue: Issue): Promise<Issue> {
+    let current = issue;
+    if (stopTarget(current) === "merge") {
+      tracker.stopLocal([{ key: current.key, version: current.version, target: "merge" }]);
+      current = tracker.get(current.key);
+    }
+    if (stopTarget(current) === "session") {
+      const result = await this.stopSessionsFn(tracker, [
+        { key: current.key, version: current.version, target: "session" },
+      ]);
+      if ("authorize" in result) {
+        throw new Problem(
+          `Connect T3 authorization before stopping ${current.key}: ${result.authorize}`,
+          409,
+        );
+      }
+      if (result.failures.length > 0) {
+        const failure = result.failures.find((f) => f.key === current.key) ?? result.failures[0];
+        throw new Problem(
+          failure?.message ?? `Failed to interrupt active T3 session for ${current.key}.`,
+          409,
+        );
+      }
+      current = tracker.get(current.key);
+    }
+    return current;
+  }
+
   async performAction(tracker: Tracker, action: FactoryRunAction): Promise<FactorySnapshot> {
     const parsed = factoryRunActionInput.parse(action);
     const issue = tracker.get(parsed.key);
@@ -2062,6 +2769,13 @@ export class FactoryEngine {
 
     switch (parsed.action) {
       case "dispatch_now": {
+        const config = tracker.factoryConfig(issue.project);
+        if (config.mode !== "running") {
+          throw new Problem(
+            "Factory is paused or draining. Switch mode to Running before dispatching.",
+            409,
+          );
+        }
         if (this.isIssueBlocked(tracker, issue)) {
           throw new Problem(`${issue.key} is blocked by ${issue.blockedBy}.`, 409);
         }
@@ -2070,7 +2784,7 @@ export class FactoryEngine {
           tracker.updateFactoryRun(run.id, { nextRetryAt: null }, run.leaseUntil);
         }
         this.deps.onChange?.(tracker.space);
-        await this.triggerTick();
+        await this.triggerActionTick();
         return this.snapshot(tracker);
       }
 
@@ -2078,18 +2792,22 @@ export class FactoryEngine {
         if (closed(issue) || issue.archived || issue.example) {
           throw new Problem(`${issue.key} cannot be retried in its current state.`, 409);
         }
+        const stoppedIssue = await this.stopActiveIssueWork(tracker, issue);
         abortIssueVerifies();
-        tracker.cancelActiveRuns(issue.key, "Retried by user");
-        this.moveIssueBackToTodoIfInReview(tracker, issue);
-        tracker.enqueueFactoryRuns({ keys: [issue.key], stage: "implement" });
+        tracker.cancelActiveRuns(stoppedIssue.key, "Retried by user");
+        this.releaseResolvingGroup(tracker, stoppedIssue.key, false);
+        this.moveIssueBackToTodoIfInReview(tracker, tracker.get(stoppedIssue.key));
+        tracker.enqueueFactoryRuns({ keys: [stoppedIssue.key], stage: "implement" });
         this.deps.onChange?.(tracker.space);
-        await this.triggerTick();
+        await this.triggerActionTick();
         return this.snapshot(tracker);
       }
 
       case "cancel": {
+        const stoppedIssue = await this.stopActiveIssueWork(tracker, issue);
         abortIssueVerifies();
-        tracker.cancelActiveRuns(issue.key, "Canceled by user");
+        tracker.cancelActiveRuns(stoppedIssue.key, "Canceled by user");
+        this.releaseResolvingGroup(tracker, stoppedIssue.key, false);
         this.deps.onChange?.(tracker.space);
         return this.snapshot(tracker);
       }
@@ -2127,6 +2845,7 @@ export class FactoryEngine {
           }
         } else {
           tracker.cancelActiveRuns(issue.key, "Promoted to merge queue");
+          this.releaseResolvingGroup(tracker, issue.key, false);
           const [queued] = tracker.enqueueFactoryRuns({ keys: [issue.key], stage: "integrate" });
           if (queued) {
             this.copyRunContext(tracker, queued, latestRun);
@@ -2139,17 +2858,19 @@ export class FactoryEngine {
           }
         }
         this.deps.onChange?.(tracker.space);
-        await this.triggerTick();
+        await this.triggerActionTick();
         return this.snapshot(tracker);
       }
 
       case "move_lane": {
         switch (parsed.lane) {
           case "queue": {
+            const stoppedIssue = await this.stopActiveIssueWork(tracker, issue);
             abortIssueVerifies();
-            tracker.cancelActiveRuns(issue.key, "Moved to queue");
-            this.moveIssueBackToTodoIfInReview(tracker, issue);
-            tracker.enqueueFactoryRuns({ keys: [issue.key], stage: "implement" });
+            tracker.cancelActiveRuns(stoppedIssue.key, "Moved to queue");
+            this.releaseResolvingGroup(tracker, stoppedIssue.key, false);
+            this.moveIssueBackToTodoIfInReview(tracker, tracker.get(stoppedIssue.key));
+            tracker.enqueueFactoryRuns({ keys: [stoppedIssue.key], stage: "implement" });
             this.deps.onChange?.(tracker.space);
             return this.snapshot(tracker);
           }
@@ -2162,10 +2883,11 @@ export class FactoryEngine {
             const prior = tracker.latestFactoryRun(issue.key);
             abortIssueVerifies();
             tracker.cancelActiveRuns(issue.key, "Moved to verifying");
+            this.releaseResolvingGroup(tracker, issue.key, false);
             const [queued] = tracker.enqueueFactoryRuns({ keys: [issue.key], stage: "verify" });
             if (queued) this.copyRunContext(tracker, queued, prior);
             this.deps.onChange?.(tracker.space);
-            await this.triggerTick();
+            await this.triggerActionTick();
             return this.snapshot(tracker);
           }
           case "needs_human": {
@@ -2184,6 +2906,7 @@ export class FactoryEngine {
                 .run(nowIso, issue.key);
               tracker.touch();
             });
+            this.releaseResolvingGroup(tracker, issue.key, false);
             this.transitionIssueToReview(tracker, issue.key, "Moved to human review");
             this.deps.onChange?.(tracker.space);
             return this.snapshot(tracker);
@@ -2215,6 +2938,7 @@ export class FactoryEngine {
             }
             abortIssueVerifies();
             tracker.cancelActiveRuns(issue.key, "Marked done");
+            this.releaseResolvingGroup(tracker, issue.key, false);
             const fresh = tracker.get(issue.key);
             tracker.update({ key: fresh.key, version: fresh.version, changes: { status: "Done" } });
             this.deps.onChange?.(tracker.space);
@@ -2245,7 +2969,7 @@ export class FactoryEngine {
     );
 
     const nowIso = this.nowIso();
-    const canceledRunKeys = transaction(this.db, () => {
+    const canceledRuns = transaction(this.db, () => {
       const rows = this.db
         .prepare(
           `UPDATE factory_runs
@@ -2255,12 +2979,16 @@ export class FactoryEngine {
                SELECT i.key FROM issues i JOIN projects p ON p.key=i.project
                WHERE p.workspace=? AND p.archived=0 AND (? IS NULL OR i.project=?)
              )
-           RETURNING issueKey`,
+           RETURNING issueKey,stage`,
         )
-        .all(nowIso, tracker.space, targetProject, targetProject) as { issueKey: unknown }[];
+        .all(nowIso, tracker.space, targetProject, targetProject) as {
+        issueKey: unknown;
+        stage: unknown;
+      }[];
       if (rows.length) tracker.touch();
-      return rows.map((row) => String(row.issueKey));
+      return rows.map((row) => ({ key: String(row.issueKey), stage: String(row.stage) }));
     });
+    const canceledRunKeys = canceledRuns.map((r) => r.key);
     const stoppedKeys = new Set(canceledRunKeys);
 
     const targets: StopTarget[] = [];
@@ -2270,28 +2998,35 @@ export class FactoryEngine {
       if (target) targets.push({ key: issue.key, version: issue.version, target });
     }
 
+    let result: FactoryStopAllResult;
     if (targets.length > 0) {
       const stopResult = await this.stopSessionsFn(tracker, targets);
-      this.deps.onChange?.(tracker.space);
       if ("authorize" in stopResult) {
-        return {
+        result = {
           stopped: Math.max(canceledRunKeys.length, stoppedKeys.size),
           authorize: stopResult.authorize,
           failures: [],
         };
+      } else {
+        const failedKeys = new Set(stopResult.failures.map((f) => f.key));
+        for (const target of targets) {
+          if (!failedKeys.has(target.key)) stoppedKeys.add(target.key);
+        }
+        result = {
+          stopped: Math.max(canceledRunKeys.length, stoppedKeys.size),
+          failures: stopResult.failures,
+        };
       }
-      const failedKeys = new Set(stopResult.failures.map((f) => f.key));
-      for (const target of targets) {
-        if (!failedKeys.has(target.key)) stoppedKeys.add(target.key);
-      }
-      return {
-        stopped: Math.max(canceledRunKeys.length, stoppedKeys.size),
-        failures: stopResult.failures,
-      };
+    } else {
+      result = { stopped: Math.max(canceledRunKeys.length, stoppedKeys.size), failures: [] };
+    }
+
+    for (const row of canceledRuns) {
+      if (row.stage === "deconflict") this.releaseResolvingGroup(tracker, row.key, false);
     }
 
     this.deps.onChange?.(tracker.space);
-    return { stopped: Math.max(canceledRunKeys.length, stoppedKeys.size), failures: [] };
+    return result;
   }
 
   snapshot(tracker: Tracker): FactorySnapshot {
