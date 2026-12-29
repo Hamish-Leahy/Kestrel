@@ -40,12 +40,26 @@ interface LinkedIssue {
 function linkedIssues(tracker: Tracker, branch: string): LinkedIssue[] {
   return tracker.db
     .prepare(
-      `SELECT i.key, i.project, i.status, i.archived
-       FROM resolution_sessions s
-       JOIN issues i ON i.key = s.key
-       WHERE s.branch = ?`,
+      `SELECT DISTINCT i.key, i.project, i.status, i.archived
+       FROM issues i
+       WHERE i.key IN (
+         SELECT key FROM resolution_sessions WHERE branch = ?
+         UNION
+         SELECT issueKey FROM factory_runs WHERE branch = ?
+       )`,
     )
-    .all(branch) as unknown as LinkedIssue[];
+    .all(branch, branch) as unknown as LinkedIssue[];
+}
+
+function hasActiveFactoryRun(tracker: Tracker, branch: string): boolean {
+  return Boolean(
+    tracker.db
+      .prepare(
+        `SELECT 1 FROM factory_runs
+         WHERE branch = ? AND (status IN ('queued', 'leased', 'running', 'retry_wait') OR leaseUntil > ?)`,
+      )
+      .get(branch, Date.now()),
+  );
 }
 
 function hasActiveReview(tracker: Tracker, branch: string): boolean {
@@ -63,10 +77,12 @@ function skipReason(
   tree: Worktree,
   issues: LinkedIssue[],
   activeReview: boolean,
+  activeFactoryRun: boolean,
   cutoff: number,
   atLimit: boolean,
 ): string | null {
   if (activeReview) return "Review in progress";
+  if (activeFactoryRun) return "Active factory run";
   if (issues.length === 0) return "No linked issue in resolution_sessions";
   const open = issues.find(
     (issue) => issue.status !== "Done" && issue.status !== "Canceled" && !issue.archived,
@@ -145,6 +161,7 @@ export async function pruneFactoryWorktrees(
         tree,
         linkedIssues(tracker, tree.branch),
         hasActiveReview(tracker, tree.branch),
+        hasActiveFactoryRun(tracker, tree.branch),
         cutoff,
         report.removed.length >= maxRemovals,
       );

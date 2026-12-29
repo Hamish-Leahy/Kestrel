@@ -3,14 +3,21 @@ import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { extname, join } from "node:path";
 import { z } from "zod";
+import { nextCronRun } from "../shared/cron-schedule";
 import {
   approval,
   comment,
   createIssue,
+  cronJobInput,
+  cronJobUpdate,
   deconflict,
   defaultWorkspace,
   diffRequest,
   displayName,
+  factoryConfigInput,
+  factoryEnqueueInput,
+  factoryModeInput,
+  factoryRunActionInput,
   issueBatch,
   issueKey,
   itemType,
@@ -19,11 +26,15 @@ import {
   projectKey,
   spaceInfo,
   updateIssue,
+  type Workspace,
   workspace,
 } from "../shared/model";
+import { CronScheduler } from "./cron";
 import { Desktop } from "./desktop";
 import { discovery } from "./discovery";
 import { documentDraft } from "./documentation";
+import { FactoryEngine } from "./factory";
+import { FactoryEventHub } from "./factory-sse";
 import { extractKeys, linkedDiff, repoLogos, repoRoot, repositories } from "./git";
 import { Reviews } from "./reviews";
 import { stopIssues } from "./stop";
@@ -52,10 +63,29 @@ function start(db: Database) {
   initSessions(db);
   const syncer = new Synchronizer(db);
   const reviews = new Reviews(db);
+  const factoryHub = new FactoryEventHub();
+  const notifyFactory = (target: Workspace | "all") => {
+    factoryHub.notify(target, (ws) => factory.snapshot(new Tracker(db, ws)));
+  };
+  const crons = new CronScheduler(db, {
+    pollReviews: () => reviews.poll(),
+  });
+  const factory = new FactoryEngine(db, {
+    stopSessions: (tracker, targets) =>
+      stopIssues(tracker, targets, async () => t3Access.connect(await t3Endpoint())),
+    runDueCrons: async () => {
+      const report = await crons.tick();
+      if (report.executed > 0 || report.failed > 0) notifyFactory("all");
+    },
+    onChange: (target) => notifyFactory(target),
+  });
   const pollReviews = () =>
     void reviews.poll().catch((error) => console.error("PR sync failed", error.message));
   const runJobs = () => {
     void startAssigned(db).catch((error) => console.error("Assignment dispatch failed", error.message));
+  };
+  const runFactoryTick = () => {
+    void factory.tick().catch((error) => console.error("Factory tick failed", error.message));
   };
 
   if (process.env.KESTREL_DEV !== "1") {
@@ -68,6 +98,8 @@ function start(db: Database) {
     setTimeout(() => void checkSessions(db), 1500).unref();
     setTimeout(pollReviews, 2500).unref();
     setInterval(pollReviews, 30000).unref();
+    setTimeout(runFactoryTick, 1500).unref();
+    setInterval(runFactoryTick, 5000).unref();
     const scheduled = () => {
       const o = new Tracker(db, defaultWorkspace).options();
       if (
@@ -79,7 +111,30 @@ function start(db: Database) {
     setTimeout(scheduled, 1200).unref();
     setInterval(scheduled, 30000).unref();
   }
-  return { db, runJobs, syncer, reviews, pollReviews };
+  return {
+    db,
+    runJobs,
+    syncer,
+    reviews,
+    pollReviews,
+    factory,
+    crons,
+    factoryHub,
+    notifyFactory,
+    runFactoryTick,
+  };
+}
+const cronMutationInput = z.discriminatedUnion("action", [
+  z.strictObject({ action: z.literal("create"), job: cronJobInput }),
+  z.strictObject({ action: z.literal("update"), job: cronJobUpdate }),
+  z.strictObject({ action: z.literal("delete"), id: z.number().int().positive() }),
+]);
+function computeNextCronRun(schedule: string) {
+  try {
+    return nextCronRun(schedule).toISOString();
+  } catch (error) {
+    throw new Problem(error instanceof Error ? error.message : "Invalid cron schedule", 400);
+  }
 }
 let t3Access: T3Access;
 const origins = new Set<string>();
@@ -127,10 +182,13 @@ async function dispatch(req: IncomingMessage, url: URL) {
     }
   }
   if (!services) throw new Problem("Unlock Kestrel and finish setup first.", 423);
-  const { db, syncer, reviews, pollReviews, runJobs } = services;
+  const { db, syncer, reviews, pollReviews, runJobs, factory, crons, notifyFactory, runFactoryTick } =
+    services;
   const service = new Tracker(db, workspace.parse(url.searchParams.get("workspace")));
   if (req.method === "GET") {
     switch (path) {
+      case "/api/factory/state":
+        return factory.snapshot(service);
       case "/api/session": {
         const issue = service.get(issueKey.parse(url.searchParams.get("key")));
         return session(service, issue.resolvingKey || issue.key) ?? null;
@@ -187,12 +245,77 @@ async function dispatch(req: IncomingMessage, url: URL) {
         const { key, version } = approval.pick({ key: true, version: true }).parse(input);
         return reviews.preview(service, key, version);
       }
-      case "/api/review":
-        return reviews.approve(service, approval.parse(input));
-      case "/api/deconflict":
-        return reviews.deconflict(service, deconflict.parse(input));
-      case "/api/pause-merge":
-        return reviews.pause(service, issueKey.parse(input.key));
+      case "/api/factory/config": {
+        const config = service.saveFactory(factoryConfigInput.parse(input));
+        notifyFactory(service.space);
+        if (config.mode === "running") runFactoryTick();
+        return config;
+      }
+      case "/api/factory/mode": {
+        const { project: targetProject, mode } = factoryModeInput.parse(input);
+        const config = service.setFactoryMode(targetProject ?? null, mode);
+        notifyFactory(service.space);
+        if (config.mode === "running") runFactoryTick();
+        return config;
+      }
+      case "/api/factory/enqueue": {
+        const runs = service.enqueueFactoryRuns(factoryEnqueueInput.parse(input));
+        notifyFactory(service.space);
+        runFactoryTick();
+        return { runs };
+      }
+      case "/api/factory/run-action": {
+        const snap = await factory.performAction(service, factoryRunActionInput.parse(input));
+        notifyFactory(service.space);
+        return snap;
+      }
+      case "/api/factory/stop-all": {
+        const { project: targetProject } = z
+          .strictObject({ project: projectKey.nullable().optional() })
+          .parse(input);
+        const result = await factory.stopAll(service, targetProject ?? null);
+        notifyFactory(service.space);
+        return result;
+      }
+      case "/api/factory/crons": {
+        const parsed = cronMutationInput.parse(input);
+        if (parsed.action === "create") {
+          const cron = service.createCronJob(parsed.job, computeNextCronRun(parsed.job.schedule));
+          notifyFactory(service.space);
+          return { cron };
+        }
+        if (parsed.action === "update") {
+          const nextRunAt =
+            parsed.job.schedule !== undefined ? computeNextCronRun(parsed.job.schedule) : undefined;
+          const cron = service.updateCronJob(parsed.job, nextRunAt);
+          notifyFactory(service.space);
+          return { cron };
+        }
+        const result = service.deleteCronJob(parsed.id);
+        notifyFactory(service.space);
+        return result;
+      }
+      case "/api/factory/cron-run": {
+        const { id } = z.strictObject({ id: z.number().int().positive() }).parse(input);
+        const run = await crons.runNow(service, id);
+        notifyFactory(service.space);
+        return { run };
+      }
+      case "/api/review": {
+        const reviewed = await reviews.approve(service, approval.parse(input));
+        notifyFactory(service.space);
+        return reviewed;
+      }
+      case "/api/deconflict": {
+        const deconflicted = await reviews.deconflict(service, deconflict.parse(input));
+        notifyFactory(service.space);
+        return deconflicted;
+      }
+      case "/api/pause-merge": {
+        const paused = reviews.pause(service, issueKey.parse(input.key));
+        notifyFactory(service.space);
+        return paused;
+      }
       case "/api/resolve": {
         const { key, version } = z
           .object({ key: issueKey, version: z.number().int().positive() })
@@ -286,21 +409,33 @@ async function dispatch(req: IncomingMessage, url: URL) {
       case "/api/create": {
         const i = service.create(createIssue.parse(input));
         runJobs();
+        notifyFactory(service.space);
         return i;
       }
       case "/api/update": {
         const i = service.update(updateIssue.parse(input));
         runJobs();
+        notifyFactory(service.space);
         return i;
       }
-      case "/api/archive-done":
-        return service.archiveDone(input);
+      case "/api/archive-done": {
+        const archived = service.archiveDone(input);
+        notifyFactory(service.space);
+        return archived;
+      }
       case "/api/issue-batch": {
         const batch = issueBatch.parse(input);
-        if (batch.action === "stop")
-          return stopIssues(service, batch.issues, async () => t3Access.connect(await t3Endpoint()));
+        if (batch.action === "stop") {
+          const stopped = await stopIssues(service, batch.issues, async () =>
+            t3Access.connect(await t3Endpoint()),
+          );
+          notifyFactory(service.space);
+          return stopped;
+        }
         if (batch.action === "delete") await snapshot(db);
-        return service.batchIssues(batch);
+        const result = service.batchIssues(batch);
+        notifyFactory(service.space);
+        return result;
       }
       case "/api/comment":
         return service.comment(comment.parse(input));
@@ -367,6 +502,16 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
       return res.end("T3 Code connected. Return to Kestrel and click Force stop again.");
     }
+    if (url.pathname === "/api/factory/stream" && req.method === "GET") {
+      if (app && req.headers["x-kestrel-session"] !== token)
+        throw new Problem("Open this workspace from Kestrel.", 403);
+      if (!services) throw new Problem("Unlock Kestrel and finish setup first.", 423);
+      const space = workspace.parse(url.searchParams.get("workspace"));
+      const service = new Tracker(services.db, space);
+      if (!service.spaces().some((s) => s.id === space)) throw new Problem("Workspace not found", 404);
+      services.factoryHub.subscribe(space, res, services.factory.snapshot(service));
+      return;
+    }
     if (url.pathname.startsWith("/api/")) return send(res, await dispatch(req, url));
     const file = url.pathname === "/" ? "/index.html" : url.pathname;
     const type = mime[extname(file)];
@@ -400,6 +545,7 @@ server.listen(app ? 0 : Number(process.env.KESTREL_PORT || 4317), "127.0.0.1", (
 });
 
 function stop() {
+  services?.factoryHub.close();
   if (app) {
     // No client can keep the unlocked database alive after the native window closes.
     server.close();
