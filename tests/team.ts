@@ -18,3 +18,7 @@ export const dropSearch = `
     .map((name) => `DROP TRIGGER ${name};`)
     .join(" ")}
   DROP TABLE search_index; DROP TABLE search_docs;`;
+
+// Return a database to its shape before the version 13 factory and cron tables.
+export const dropFactory =
+  "DROP TABLE cron_runs; DROP TABLE cron_jobs; DROP TABLE factory_runs; DROP TABLE factories;";

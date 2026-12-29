@@ -1,12 +1,17 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { nextCronRun, validateCronSchedule } from "../shared/cron-schedule";
 import {
   branchName,
   comment,
   createIssue,
   createIssues,
   createPlan,
+  cronJobInput,
+  cronJobUpdate,
   defaultWorkspace,
+  factoryEnqueueInput,
+  factoryModeInput,
   issueKey,
   planId,
   projectKey,
@@ -38,6 +43,19 @@ export function mcpServer(db: Database) {
     const tracker = resource(id);
     if (!tracker.options().aiWrites) throw new Problem("MCP writes are disabled in Settings", 403);
     return tracker;
+  }
+  function requireWorkspace(tracker: Tracker) {
+    if (!tracker.spaces().some((s) => s.id === tracker.space))
+      throw new Problem("Workspace not found", 404);
+  }
+  function nextRunForSchedule(schedule: string) {
+    const invalid = validateCronSchedule(schedule);
+    if (invalid) throw new Problem(invalid, 400);
+    try {
+      return nextCronRun(schedule).toISOString();
+    } catch (error) {
+      throw new Problem(error instanceof Error ? error.message : "Invalid cron schedule", 400);
+    }
   }
   const scope = z.object({ workspace });
   const result = (value: Record<string, unknown>) => ({
@@ -274,6 +292,95 @@ export function mcpServer(db: Database) {
           refs: r.refs.slice(0, limit),
         })),
       })),
+  );
+  server.registerTool(
+    "factory_status",
+    {
+      description:
+        "Inspect the Software Factory status for a workspace, including factory configs, issue lane cards, recent runs, local cron jobs, recent cron runs and telemetry. Optionally filter to one project.",
+      inputSchema: scope.extend({ project: projectKey.optional() }),
+      annotations: read,
+    },
+    ({ workspace, project }) =>
+      run(() => {
+        const tracker = resource(workspace);
+        requireWorkspace(tracker);
+        return { snapshot: tracker.factorySnapshot(undefined, project) };
+      }),
+  );
+  server.registerTool(
+    "enqueue_factory",
+    {
+      description:
+        "Queue one or more open issues for the Software Factory. Skips creating duplicates when an active run already exists and rejects closed, archived or example issues.",
+      inputSchema: scope.extend({
+        ...factoryEnqueueInput.shape,
+        stage: z.enum(["implement", "verify"]).default("implement"),
+      }),
+      annotations: write,
+    },
+    ({ workspace, keys, stage, modelOverride }) =>
+      run(() => ({
+        runs: writable(workspace).enqueueFactoryRuns({ keys, stage, modelOverride }),
+      })),
+  );
+  server.registerTool(
+    "set_factory_mode",
+    {
+      description:
+        "Set the Software Factory mode (running, draining or paused) for a workspace default or one project.",
+      inputSchema: scope.extend(factoryModeInput.shape),
+      annotations: { ...write, destructiveHint: true },
+    },
+    ({ workspace, project, mode }) =>
+      run(() => ({ config: writable(workspace).setFactoryMode(project ?? null, mode) })),
+  );
+  const cronJobPayload = z.strictObject({
+    ...cronJobUpdate.shape,
+    id: cronJobUpdate.shape.id.optional(),
+  });
+  server.registerTool(
+    "manage_cron_job",
+    {
+      description:
+        "List, create, update or delete local cron jobs for a workspace. Listing is read-only. Create, update and delete require MCP writes and validate schedules.",
+      inputSchema: scope.extend({
+        action: z.enum(["list", "create", "update", "delete"]),
+        id: z.number().int().positive().optional(),
+        job: cronJobPayload.optional(),
+        patch: cronJobPayload.optional(),
+      }),
+      annotations: { ...write, destructiveHint: true },
+    },
+    ({ workspace, action, id, job, patch }) =>
+      run(() => {
+        if (action === "list") {
+          const tracker = resource(workspace);
+          requireWorkspace(tracker);
+          return { crons: tracker.cronJobs(), recentRuns: tracker.cronRuns(undefined, 25) };
+        }
+        const tracker = writable(workspace);
+        if (action === "create") {
+          if (!job) throw new Problem("Provide job for create", 400);
+          const created = cronJobInput.parse(job);
+          return { cron: tracker.createCronJob(created, nextRunForSchedule(created.schedule)) };
+        }
+        if (action === "update") {
+          if (patch && job) throw new Problem("Provide either patch or job for update", 400);
+          const raw = patch ?? job;
+          if (!raw) throw new Problem("Provide patch or job for update", 400);
+          if (id !== undefined && raw.id !== undefined && id !== raw.id)
+            throw new Problem("Mismatched cron job id", 400);
+          const targetId = raw.id ?? id;
+          if (targetId === undefined) throw new Problem("Provide id for update", 400);
+          const update = cronJobUpdate.parse({ ...raw, id: targetId });
+          const nextRunAt =
+            update.schedule !== undefined ? nextRunForSchedule(update.schedule) : undefined;
+          return { cron: tracker.updateCronJob(update, nextRunAt) };
+        }
+        if (id === undefined) throw new Problem("Provide id for delete", 400);
+        return tracker.deleteCronJob(id);
+      }),
   );
   return server;
 }

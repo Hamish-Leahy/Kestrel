@@ -44,7 +44,7 @@ async function inventory(tracker: Tracker, project: string) {
   return { root, trees, common };
 }
 
-function inUse(tracker: Tracker, tree: Worktree) {
+function inUse(tracker: Tracker, tree: Worktree, now = Date.now()) {
   const projects = tracker.db.prepare("SELECT path FROM projects WHERE path IS NOT NULL").all();
   if (projects.some(({ path }) => path === tree.path || String(path).startsWith(tree.path + sep)))
     return "Connected repository";
@@ -61,10 +61,18 @@ function inUse(tracker: Tracker, tree: Worktree) {
       .get(tree.branch)
   )
     return "Review in progress";
+  if (
+    tracker.db
+      .prepare(
+        "SELECT 1 FROM factory_runs WHERE (branch=? OR worktreePath=?) AND (status IN ('queued','leased','running','retry_wait') OR leaseUntil>?)",
+      )
+      .get(tree.branch, tree.path, now)
+  )
+    return "Active factory run";
   return "";
 }
 
-async function inspect(tracker: Tracker, common: string, tree: Worktree) {
+async function inspect(tracker: Tracker, common: string, tree: Worktree, now = Date.now()) {
   try {
     if ((await repoRoot(tree.path)) !== tree.path) return "Indirect path";
     if (common !== (await git(tree.path, "rev-parse", "--path-format=absolute", "--git-common-dir")))
@@ -107,16 +115,16 @@ async function inspect(tracker: Tracker, common: string, tree: Worktree) {
       "--ignore-submodules=none",
     );
     if (status) return "Local changes, untracked or ignored files";
-    return inUse(tracker, tree);
+    return inUse(tracker, tree, now);
   } catch {
     return tree.protection || "Unable to verify checkout";
   }
 }
 
-export async function worktrees(tracker: Tracker, project: string) {
+export async function worktrees(tracker: Tracker, project: string, now = Date.now()) {
   const { common, trees } = await inventory(tracker, project);
   async function measure(tree: Worktree) {
-    tree.protection = await inspect(tracker, common, tree);
+    tree.protection = await inspect(tracker, common, tree, now);
     if (!tree.identity) return;
     try {
       const { stdout } = await exec("du", ["-skx", tree.path], { timeout: 30000 });
@@ -130,7 +138,7 @@ export async function worktrees(tracker: Tracker, project: string) {
   return trees;
 }
 
-export async function removeWorktree(tracker: Tracker, input: unknown) {
+export async function removeWorktree(tracker: Tracker, input: unknown, now = Date.now()) {
   const expected = worktreeRemoval.parse(input);
   const { root, trees, common } = await inventory(tracker, expected.project);
   const tree = trees.find((t) => t.path === expected.path);
@@ -138,7 +146,7 @@ export async function removeWorktree(tracker: Tracker, input: unknown) {
     !tree ||
     tree.branch !== expected.branch ||
     tree.head !== expected.head ||
-    (await inspect(tracker, common, tree)) ||
+    (await inspect(tracker, common, tree, now)) ||
     tree.identity !== expected.identity ||
     tracker.project(expected.project).path !== root
   )

@@ -38,11 +38,11 @@ export function initialize(db: Database, encrypted = false, examples = false) {
     "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL",
   );
   const { user_version } = db.prepare("PRAGMA user_version").get() ?? {};
-  if (user_version !== 12) {
+  if (user_version !== 13) {
     db.exec("PRAGMA foreign_keys=OFF");
     transaction(db, () => {
       const current = Number(db.prepare("PRAGMA user_version").get()?.user_version);
-      if (current > 12) throw new Error("Update Kestrel before opening this database");
+      if (current > 13) throw new Error("Update Kestrel before opening this database");
       if (current === 0) {
         db.exec(`
         CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1) STRICT;
@@ -196,9 +196,92 @@ export function initialize(db: Database, encrypted = false, examples = false) {
        PRAGMA user_version=11;
       `);
       if (current < 12) createSearchIndex(db);
+      if (current < 13) createFactoryTables(db);
     });
     db.exec("PRAGMA foreign_keys=ON");
   }
+}
+
+function createFactoryTables(db: Database) {
+  db.exec(`
+    CREATE TABLE factories(
+      id TEXT PRIMARY KEY,
+      workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      project TEXT UNIQUE REFERENCES projects(key) ON DELETE CASCADE,
+      mode TEXT NOT NULL CHECK(mode IN ('running','draining','paused')),
+      autonomy TEXT NOT NULL CHECK(autonomy IN ('supervised','auto_pr','auto_merge')),
+      maxConcurrency INTEGER NOT NULL,
+      providerPool TEXT NOT NULL CHECK(json_valid(providerPool)),
+      verifyCommand TEXT NOT NULL,
+      reviewModel TEXT,
+      maxAttempts INTEGER NOT NULL,
+      dailyBudgetUsd REAL,
+      allowImportedAutoMerge INTEGER NOT NULL DEFAULT 0,
+      updated TEXT NOT NULL
+    ) STRICT;
+    CREATE UNIQUE INDEX factories_workspace_default ON factories(workspace) WHERE project IS NULL;
+
+    CREATE TABLE factory_runs(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      issueKey TEXT NOT NULL REFERENCES issues(key) ON DELETE CASCADE,
+      stage TEXT NOT NULL CHECK(stage IN ('implement','verify','review','integrate','deconflict')),
+      attempt INTEGER NOT NULL DEFAULT 1,
+      maxAttempts INTEGER NOT NULL DEFAULT 3,
+      status TEXT NOT NULL CHECK(status IN ('queued','leased','running','passed','failed','retry_wait','needs_human','canceled')),
+      provider TEXT,
+      model TEXT,
+      threadId TEXT,
+      branch TEXT,
+      worktreePath TEXT,
+      baseSha TEXT,
+      headSha TEXT,
+      treeSha TEXT,
+      leaseUntil INTEGER NOT NULL DEFAULT 0,
+      nextRetryAt TEXT,
+      costUsd REAL,
+      summary TEXT,
+      error TEXT,
+      createdAt TEXT NOT NULL,
+      startedAt TEXT,
+      finishedAt TEXT
+    ) STRICT;
+    CREATE INDEX factory_runs_active ON factory_runs(status, nextRetryAt, id);
+    CREATE INDEX factory_runs_issue ON factory_runs(issueKey, id DESC);
+    CREATE INDEX factory_runs_branch ON factory_runs(branch);
+
+    CREATE TABLE cron_jobs(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      project TEXT REFERENCES projects(key) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      schedule TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK(kind IN ('dispatch_sweep','repo_audit','pr_integrate','worktree_gc','custom_agent')),
+      prompt TEXT NOT NULL,
+      modelOverride TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      nextRunAt TEXT NOT NULL,
+      lastRunAt TEXT,
+      lastStatus TEXT CHECK(lastStatus IS NULL OR lastStatus IN ('running','ok','failed','skipped')),
+      lastError TEXT,
+      updated TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX cron_jobs_due ON cron_jobs(enabled, nextRunAt);
+
+    CREATE TABLE cron_runs(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      jobId INTEGER NOT NULL REFERENCES cron_jobs(id) ON DELETE CASCADE,
+      scheduledFor TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('running','ok','failed','skipped')),
+      summary TEXT NOT NULL,
+      startedAt TEXT NOT NULL,
+      finishedAt TEXT,
+      UNIQUE(jobId, scheduledFor)
+    ) STRICT;
+    CREATE INDEX cron_runs_job ON cron_runs(jobId, id DESC);
+  `);
+  if (db.prepare("PRAGMA foreign_key_check").get())
+    throw new Error("Migration failed the database relationship check");
+  db.exec("PRAGMA user_version=13;");
 }
 
 // Triggers keep the index in the same transaction as every write, whichever process makes it.
