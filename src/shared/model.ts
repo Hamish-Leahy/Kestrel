@@ -732,32 +732,21 @@ export interface FactorySnapshot {
   telemetry: FactoryTelemetry;
 }
 
+const activeSessionStatuses: readonly string[] = ["running", "starting", "preparing", "queued"];
+const failedSessionStatuses: readonly string[] = ["Failed", "Stopped", "Out of credits", "Rate limited"];
+
 export function factoryLaneFor(
   issue: Issue,
   latestRun: FactoryRun | null,
   blocked = false,
 ): FactoryLane {
   if (issue.status === "Done" || issue.prStatus === "Merged") return "shipped";
-  if (
-    latestRun?.status === "needs_human" ||
-    issue.sessionStatus === "Waiting for input" ||
-    issue.prStatus === "Needs attention"
-  )
+  if (latestRun?.status === "needs_human" || issue.sessionStatus === "Waiting for input")
     return "needs_human";
-  if (
-    issue.prStatus === "Publishing" ||
-    issue.prStatus === "Waiting" ||
-    issue.prStatus === "Resolving" ||
-    (latestRun &&
-      (latestRun.stage === "integrate" || latestRun.stage === "deconflict") &&
-      activeRunStatuses.includes(latestRun.status))
-  )
+  const hasActiveRun = Boolean(latestRun && activeRunStatuses.includes(latestRun.status));
+  if (latestRun && hasActiveRun && (latestRun.stage === "integrate" || latestRun.stage === "deconflict"))
     return "merge_queue";
-  if (
-    latestRun &&
-    (latestRun.stage === "verify" || latestRun.stage === "review") &&
-    activeRunStatuses.includes(latestRun.status)
-  )
+  if (latestRun && hasActiveRun && (latestRun.stage === "verify" || latestRun.stage === "review"))
     return "verifying";
   if (
     latestRun &&
@@ -767,13 +756,19 @@ export function factoryLaneFor(
       latestRun.status === "retry_wait")
   )
     return "implementing";
+  if (issue.prStatus === "Needs attention") return "needs_human";
+  if (issue.prStatus === "Publishing" || issue.prStatus === "Waiting" || issue.prStatus === "Resolving")
+    return "merge_queue";
   if (issue.status === "In review") return "needs_human";
-  if (
-    issue.status === "In progress" &&
-    issue.sessionStatus &&
-    ["running", "starting", "preparing", "queued"].includes(issue.sessionStatus)
-  )
+  const normalizedSessionStatus = issue.sessionStatus?.toLowerCase();
+  if (normalizedSessionStatus && activeSessionStatuses.includes(normalizedSessionStatus))
     return "implementing";
+  if (
+    !hasActiveRun &&
+    ((issue.sessionStatus && failedSessionStatuses.includes(issue.sessionStatus)) ||
+      issue.jobStatus === "Launch failed")
+  )
+    return "needs_human";
   if (latestRun?.status === "failed") return "needs_human";
   if (blocked && issue.status !== "Backlog" && issue.status !== "Todo") return "needs_human";
   return "queue";

@@ -62,6 +62,10 @@ test("registers factory and cron MCP tools with expected annotations", async (t)
   assert.ok(enqueueTool);
   assert.equal(enqueueTool.annotations?.readOnlyHint, false);
   assert.equal(enqueueTool.annotations?.destructiveHint, false);
+  const stageSchema = (
+    enqueueTool.inputSchema.properties as Record<string, { enum?: string[] }> | undefined
+  )?.stage;
+  assert.deepEqual(stageSchema?.enum, ["implement", "verify"]);
 
   const modeTool = byName.get("set_factory_mode");
   assert.ok(modeTool);
@@ -162,6 +166,8 @@ test("factory_status returns workspace-scoped snapshot with optional project fil
     kesSnap.cronRuns.map((r) => r.jobId).sort((a, b) => a - b),
     [wsCron.id, kesCron.id].sort((a, b) => a - b),
   );
+  assert.equal(kesSnap.telemetry.queuedRuns, 1);
+  assert.equal(kesSnap.telemetry.maxConcurrency, 2);
   assert.equal(kesSnap.telemetry.dailyBudgetUsd, 30);
 
   const wrongProject = await call("factory_status", { workspace: "team", project: "PER" });
@@ -228,6 +234,44 @@ test("enqueue_factory enqueues open issues, deduplicates active runs, and enforc
   assert.equal(dup.data?.runs.length, 1);
   assert.equal(dup.data?.runs[0].id, run1.id);
   assert.equal(tracker.factoryRuns(open.key).length, 1);
+
+  // MCP clients cannot bypass supervised/verify/review gates via integrate, deconflict, or review stages.
+  const verifyOnly = tracker.create(createIssue.parse({ project: "KES", title: "Verify target" }));
+  for (const blockedStage of ["integrate", "deconflict", "review"]) {
+    const rejected = await call("enqueue_factory", {
+      workspace: "team",
+      keys: [verifyOnly.key],
+      stage: blockedStage,
+    });
+    assert.equal(rejected.isError, true, `expected stage ${blockedStage} to be rejected`);
+  }
+  assert.equal(tracker.factoryRuns(verifyOnly.key).length, 0);
+
+  const verified = await call<{ runs: FactoryRun[] }>("enqueue_factory", {
+    workspace: "team",
+    keys: [verifyOnly.key],
+    stage: "verify",
+  });
+  assert.equal(verified.isError, false);
+  assert.equal(verified.data?.runs[0].stage, "verify");
+
+  // MCP claim_next skips issues that already have an active factory run.
+  const claimable = tracker.create(
+    createIssue.parse({ project: "KES", title: "Manual claim target", assignee: "AI" }),
+  );
+  db.prepare("DELETE FROM ai_jobs WHERE key=?").run(claimable.key);
+  const claimed = await call<{ claimed: { issue: { key: string } } | null }>("claim_next", {
+    workspace: "team",
+    project: "KES",
+  });
+  assert.equal(claimed.isError, false);
+  assert.equal(claimed.data?.claimed?.issue.key, claimable.key);
+  const emptyClaim = await call<{ claimed: null }>("claim_next", {
+    workspace: "team",
+    project: "KES",
+  });
+  assert.equal(emptyClaim.isError, false);
+  assert.equal(emptyClaim.data?.claimed, null);
 });
 
 test("set_factory_mode transitions modes, respects aiWrites, and cannot enable allowImportedAutoMerge", async (t) => {
@@ -460,4 +504,161 @@ test("manage_cron_job creates, validates schedules, updates, lists with aiWrites
     [cron1.id],
   );
   assert.equal(tracker.cronRuns(cron2.id).length, 0);
+});
+
+test("factory_status computes project-scoped SQL aggregates without workspace 200-row truncation", async (t) => {
+  const { db, tracker, call } = await setup(t);
+  tracker.saveFactory({ project: null, mode: "paused", maxConcurrency: 4, dailyBudgetUsd: 40 });
+  tracker.saveFactory({ project: "KES", mode: "running", maxConcurrency: 2, dailyBudgetUsd: 15 });
+  tracker.saveFactory({ project: "WEB", mode: "running", maxConcurrency: 3 });
+
+  const kesIssue = tracker.create(createIssue.parse({ project: "KES", title: "KES active" }));
+  const kesShipped = tracker.create(
+    createIssue.parse({ project: "KES", title: "KES done", status: "Done" }),
+  );
+  const webIssue = tracker.create(createIssue.parse({ project: "WEB", title: "WEB noisy" }));
+  tracker.create(createIssue.parse({ project: "WEB", title: "WEB done", status: "Done" }));
+
+  const [kesRun] = tracker.enqueueFactoryRuns({ keys: [kesIssue.key] });
+  const leased = tracker.leaseFactoryRun(kesRun.id, 60_000);
+  assert.ok(leased);
+  tracker.updateFactoryRun(kesRun.id, { status: "running", costUsd: 4.5 }, leased.leaseUntil);
+
+  const now = new Date().toISOString();
+  const insertWebRun = db.prepare(
+    `INSERT INTO factory_runs(issueKey,stage,attempt,maxAttempts,status,costUsd,createdAt,finishedAt)
+    VALUES(?,'implement',1,3,'passed',1.0,?,?)`,
+  );
+  for (let i = 0; i < 205; i++) {
+    insertWebRun.run(webIssue.key, now, now);
+  }
+
+  const kesCron = tracker.createCronJob(
+    { project: "KES", name: "KES cron", schedule: "0 * * * *", kind: "repo_audit" },
+    "2026-12-29T13:00:00.000Z",
+  );
+  const webCron = tracker.createCronJob(
+    { project: "WEB", name: "WEB cron", schedule: "@every 1m", kind: "repo_audit" },
+    "2026-12-29T12:01:00.000Z",
+  );
+  const kesCronRun = tracker.recordCronRun(kesCron.id, "2026-12-29T12:00:00.000Z", "ok", "KES");
+  assert.ok(kesCronRun);
+  for (let i = 0; i < 55; i++) {
+    const slot = new Date(Date.UTC(2026, 11, 29, 12, i, 0)).toISOString();
+    tracker.recordCronRun(webCron.id, slot, "ok", `WEB ${i}`);
+  }
+
+  const res = await call<{ snapshot: FactorySnapshot }>("factory_status", {
+    workspace: "team",
+    project: "KES",
+  });
+  assert.equal(res.isError, false);
+  const snap = res.data?.snapshot;
+  assert.ok(snap);
+  assert.deepEqual(
+    snap.runs.map((r) => r.id),
+    [kesRun.id],
+  );
+  assert.deepEqual(
+    snap.cronRuns.map((r) => r.id),
+    [kesCronRun.id],
+  );
+  assert.deepEqual(snap.cards.map((c) => c.issue.key).sort(), [kesIssue.key, kesShipped.key].sort());
+  assert.equal(snap.telemetry.activeRuns, 1);
+  assert.equal(snap.telemetry.queuedRuns, 0);
+  assert.equal(snap.telemetry.spendTodayUsd, 4.5);
+  assert.equal(snap.telemetry.shippedToday, 1);
+  assert.equal(snap.telemetry.maxConcurrency, 2);
+  assert.equal(snap.telemetry.dailyBudgetUsd, 15);
+});
+
+test("manage_cron_job accepts job or patch on update and recomputes stale nextRunAt on re-enable", async (t) => {
+  const { db, tracker, call } = await setup(t);
+  const created = await call<{ cron: CronJob }>("manage_cron_job", {
+    workspace: "team",
+    action: "create",
+    job: {
+      project: "KES",
+      name: "Daily audit",
+      schedule: "15 3 * * *",
+      kind: "repo_audit",
+      prompt: "Run daily checks",
+      enabled: false,
+    },
+  });
+  assert.equal(created.isError, false);
+  const cron = created.data?.cron;
+  assert.ok(cron);
+
+  // Reject passing both patch and job together.
+  const ambiguous = await call("manage_cron_job", {
+    workspace: "team",
+    action: "update",
+    patch: { id: cron.id, name: "Patch name" },
+    job: { id: cron.id, name: "Job name" },
+  });
+  assert.equal(ambiguous.isError, true);
+
+  // Update via `job` (matching HTTP API shape) preserves omitted fields like prompt and project.
+  const viaJob = await call<{ cron: CronJob }>("manage_cron_job", {
+    workspace: "team",
+    action: "update",
+    job: { id: cron.id, name: "Updated via job" },
+  });
+  assert.equal(viaJob.isError, false);
+  assert.equal(viaJob.data?.cron.name, "Updated via job");
+  assert.equal(viaJob.data?.cron.project, "KES");
+  assert.equal(viaJob.data?.cron.prompt, "Run daily checks");
+  assert.equal(viaJob.data?.cron.enabled, false);
+
+  // Update via top-level `id` + partial `job` also works.
+  const viaTopLevelId = await call<{ cron: CronJob }>("manage_cron_job", {
+    workspace: "team",
+    action: "update",
+    id: cron.id,
+    job: { name: "Updated with top-level id" },
+  });
+  assert.equal(viaTopLevelId.isError, false);
+  assert.equal(viaTopLevelId.data?.cron.name, "Updated with top-level id");
+
+  // Re-enabling a disabled job with a stale past nextRunAt recomputes nextRunAt to the next scheduled slot.
+  db.prepare("UPDATE cron_jobs SET nextRunAt='2020-01-01T03:15:00.000Z' WHERE id=?").run(cron.id);
+  const beforeJobEnable = Date.now();
+  const enabledViaJob = await call<{ cron: CronJob }>("manage_cron_job", {
+    workspace: "team",
+    action: "update",
+    job: { id: cron.id, enabled: true },
+  });
+  const afterJobEnable = Date.now();
+  assert.equal(enabledViaJob.isError, false);
+  assert.equal(enabledViaJob.data?.cron.enabled, true);
+  const nextViaJob = new Date(enabledViaJob.data?.cron.nextRunAt ?? "");
+  assert.equal(nextViaJob.getUTCHours(), 3);
+  assert.equal(nextViaJob.getUTCMinutes(), 15);
+  assert.ok(nextViaJob.getTime() > beforeJobEnable);
+  assert.ok(nextViaJob.getTime() <= afterJobEnable + 86_400_000);
+
+  // Disable again, wind back nextRunAt, and verify backward-compatible `patch` also recomputes nextRunAt.
+  const disabled = await call<{ cron: CronJob }>("manage_cron_job", {
+    workspace: "team",
+    action: "update",
+    patch: { id: cron.id, enabled: false },
+  });
+  assert.equal(disabled.isError, false);
+  db.prepare("UPDATE cron_jobs SET nextRunAt='2020-01-01T03:15:00.000Z' WHERE id=?").run(cron.id);
+  const beforePatchEnable = Date.now();
+  const enabledViaPatch = await call<{ cron: CronJob }>("manage_cron_job", {
+    workspace: "team",
+    action: "update",
+    patch: { id: cron.id, enabled: true },
+  });
+  const afterPatchEnable = Date.now();
+  assert.equal(enabledViaPatch.isError, false);
+  assert.equal(enabledViaPatch.data?.cron.enabled, true);
+  const nextViaPatch = new Date(enabledViaPatch.data?.cron.nextRunAt ?? "");
+  assert.equal(nextViaPatch.getUTCHours(), 3);
+  assert.equal(nextViaPatch.getUTCMinutes(), 15);
+  assert.ok(nextViaPatch.getTime() > beforePatchEnable);
+  assert.ok(nextViaPatch.getTime() <= afterPatchEnable + 86_400_000);
+  assert.equal(tracker.cronJob(cron.id).nextRunAt, enabledViaPatch.data?.cron.nextRunAt);
 });

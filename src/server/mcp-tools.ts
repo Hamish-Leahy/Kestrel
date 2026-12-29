@@ -305,21 +305,7 @@ export function mcpServer(db: Database) {
       run(() => {
         const tracker = resource(workspace);
         requireWorkspace(tracker);
-        if (project) tracker.project(project);
-        const snapshot = tracker.factorySnapshot();
-        if (!project) return { snapshot };
-        const crons = snapshot.crons.filter((c) => c.project === null || c.project === project);
-        const cronIds = new Set(crons.map((c) => c.id));
-        return {
-          snapshot: {
-            ...snapshot,
-            configs: snapshot.configs.filter((c) => c.project === null || c.project === project),
-            cards: snapshot.cards.filter((c) => c.issue.project === project),
-            runs: snapshot.runs.filter((r) => r.issueKey.startsWith(`${project}-`)),
-            crons,
-            cronRuns: snapshot.cronRuns.filter((r) => cronIds.has(r.jobId)),
-          },
-        };
+        return { snapshot: tracker.factorySnapshot(undefined, project) };
       }),
   );
   server.registerTool(
@@ -327,7 +313,10 @@ export function mcpServer(db: Database) {
     {
       description:
         "Queue one or more open issues for the Software Factory. Skips creating duplicates when an active run already exists and rejects closed, archived or example issues.",
-      inputSchema: scope.extend(factoryEnqueueInput.shape),
+      inputSchema: scope.extend({
+        ...factoryEnqueueInput.shape,
+        stage: z.enum(["implement", "verify"]).default("implement"),
+      }),
       annotations: write,
     },
     ({ workspace, keys, stage, modelOverride }) =>
@@ -346,6 +335,10 @@ export function mcpServer(db: Database) {
     ({ workspace, project, mode }) =>
       run(() => ({ config: writable(workspace).setFactoryMode(project ?? null, mode) })),
   );
+  const cronJobPayload = z.strictObject({
+    ...cronJobUpdate.shape,
+    id: cronJobUpdate.shape.id.optional(),
+  });
   server.registerTool(
     "manage_cron_job",
     {
@@ -354,8 +347,8 @@ export function mcpServer(db: Database) {
       inputSchema: scope.extend({
         action: z.enum(["list", "create", "update", "delete"]),
         id: z.number().int().positive().optional(),
-        job: cronJobInput.optional(),
-        patch: cronJobUpdate.optional(),
+        job: cronJobPayload.optional(),
+        patch: cronJobPayload.optional(),
       }),
       annotations: { ...write, destructiveHint: true },
     },
@@ -369,14 +362,21 @@ export function mcpServer(db: Database) {
         const tracker = writable(workspace);
         if (action === "create") {
           if (!job) throw new Problem("Provide job for create", 400);
-          return { cron: tracker.createCronJob(job, nextRunForSchedule(job.schedule)) };
+          const created = cronJobInput.parse(job);
+          return { cron: tracker.createCronJob(created, nextRunForSchedule(created.schedule)) };
         }
         if (action === "update") {
-          if (!patch) throw new Problem("Provide patch for update", 400);
-          if (id !== undefined && id !== patch.id) throw new Problem("Mismatched cron job id", 400);
+          if (patch && job) throw new Problem("Provide either patch or job for update", 400);
+          const raw = patch ?? job;
+          if (!raw) throw new Problem("Provide patch or job for update", 400);
+          if (id !== undefined && raw.id !== undefined && id !== raw.id)
+            throw new Problem("Mismatched cron job id", 400);
+          const targetId = raw.id ?? id;
+          if (targetId === undefined) throw new Problem("Provide id for update", 400);
+          const update = cronJobUpdate.parse({ ...raw, id: targetId });
           const nextRunAt =
-            patch.schedule !== undefined ? nextRunForSchedule(patch.schedule) : undefined;
-          return { cron: tracker.updateCronJob(patch, nextRunAt) };
+            update.schedule !== undefined ? nextRunForSchedule(update.schedule) : undefined;
+          return { cron: tracker.updateCronJob(update, nextRunAt) };
         }
         if (id === undefined) throw new Problem("Provide id for delete", 400);
         return tracker.deleteCronJob(id);
