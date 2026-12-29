@@ -167,11 +167,21 @@ const schedulePresets = [
   { label: "Daily 02:00", value: "0 2 * * *" },
 ];
 
+const BULK_ENQUEUE_CHUNK_SIZE = 200;
+const POLL_INTERVAL_MS = 3_000;
+const SSE_RECONNECT_DELAYS_MS = [5_000, 15_000, 30_000] as const;
+
 type StopAllResponse = {
   stopped: number;
   authorize?: string;
   failures: { key: string; message: string }[];
 };
+
+interface SnapshotState {
+  data: FactorySnapshot | null;
+  scope: string | null;
+  gen: number;
+}
 
 function defaultFactoryConfig(workspace: Workspace, project: string | null): FactoryConfig {
   return {
@@ -238,6 +248,14 @@ function providerName(id: string): string {
   return providers.find((p) => p.id === id)?.name ?? id;
 }
 
+function formatRunModel(run: Pick<FactoryRun, "provider" | "model">): string {
+  if (run.model?.includes("/")) return modelLabel(run.model);
+  if (run.provider && run.model) return modelLabel(`${run.provider}/${run.model}`);
+  if (run.model) return run.model;
+  if (run.provider) return providerName(run.provider);
+  return "";
+}
+
 function isRunActive(run: FactoryRun | null): boolean {
   return Boolean(run && activeRunStatuses.includes(run.status));
 }
@@ -267,7 +285,13 @@ function dropActionFor(key: string, lane: FactoryLane): FactoryRunAction {
 export function FactoryView({ data, openIssue, createIssue, refreshApp }: FactoryViewProps) {
   const notice = useContext(Notice);
   const space = data.workspace;
-  const [snapshot, setSnapshot] = useState<FactorySnapshot | null>(null);
+  const [snapshotState, setSnapshotState] = useState<SnapshotState>({
+    data: null,
+    scope: null,
+    gen: 0,
+  });
+  const snapshot = snapshotState.data;
+  const snapshotScope = snapshotState.scope;
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [streamLive, setStreamLive] = useState(false);
@@ -285,38 +309,103 @@ export function FactoryView({ data, openIssue, createIssue, refreshApp }: Factor
   const [stopOpen, setStopOpen] = useState(false);
   const [cronOpen, setCronOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const pollInFlight = useRef(false);
   const activeSpace = useRef(space);
+  const activeScopeRef = useRef<string | null>(null);
+  const prevScopeRef = useRef<string | null>(null);
+  const scopeGenRef = useRef(0);
+  const inFlightRef = useRef(0);
+  const fetchSeqRef = useRef(0);
+  const pendingSilentFetchRef = useRef(false);
+  const mountedRef = useRef(true);
 
   const activeScope =
     scopeProject && data.projects.some((p) => p.key === scopeProject) ? scopeProject : null;
   const projectMap = useMemo(() => new Map(data.projects.map((p) => [p.key, p])), [data.projects]);
   const scopeLabel = activeScope ? (projectMap.get(activeScope)?.name ?? activeScope) : "All projects";
 
+  const applySnapshot = useCallback(
+    (next: FactorySnapshot, sourceScope: string | null = null, gen = scopeGenRef.current) => {
+      if (next.workspace !== activeSpace.current) return;
+      setSnapshotState((prev) => {
+        if (prev.data && prev.data.workspace === next.workspace && prev.gen === gen) {
+          if (next.revision < prev.data.revision) return prev;
+          if (
+            next.revision === prev.data.revision &&
+            activeScopeRef.current !== null &&
+            prev.scope === activeScopeRef.current &&
+            sourceScope !== activeScopeRef.current
+          ) {
+            return prev;
+          }
+        }
+        return { data: next, scope: sourceScope, gen };
+      });
+    },
+    [],
+  );
+
   const fetchSnapshot = useCallback(
-    async (silent = false) => {
-      if (pollInFlight.current && silent) return;
-      pollInFlight.current = true;
+    async (silent = false): Promise<void> => {
+      if (inFlightRef.current > 0 && silent) {
+        pendingSilentFetchRef.current = true;
+        return;
+      }
+      const reqSpace = space;
+      const reqScope = activeScopeRef.current;
+      const reqGen = scopeGenRef.current;
+      const fetchSeq = ++fetchSeqRef.current;
+      const path = reqScope ? `factory/state?project=${encodeURIComponent(reqScope)}` : "factory/state";
+      inFlightRef.current += 1;
       try {
-        const next = await api<FactorySnapshot>(space, "factory/state");
-        if (activeSpace.current !== space) return;
-        setSnapshot(next);
+        const next = await api<FactorySnapshot>(reqSpace, path);
+        if (
+          !mountedRef.current ||
+          activeSpace.current !== reqSpace ||
+          scopeGenRef.current !== reqGen ||
+          fetchSeqRef.current !== fetchSeq
+        ) {
+          return;
+        }
+        applySnapshot(next, reqScope, reqGen);
         setLoadError("");
         setLoading(false);
       } catch (error) {
-        if (activeSpace.current !== space) return;
+        if (
+          !mountedRef.current ||
+          activeSpace.current !== reqSpace ||
+          scopeGenRef.current !== reqGen ||
+          fetchSeqRef.current !== fetchSeq
+        ) {
+          return;
+        }
         setLoadError(errorText(error));
         setLoading(false);
       } finally {
-        pollInFlight.current = false;
+        inFlightRef.current = Math.max(0, inFlightRef.current - 1);
+        if (
+          inFlightRef.current === 0 &&
+          pendingSilentFetchRef.current &&
+          mountedRef.current &&
+          activeSpace.current === reqSpace
+        ) {
+          pendingSilentFetchRef.current = false;
+          void fetchSnapshot(true);
+        }
       }
     },
-    [space],
+    [space, applySnapshot],
   );
 
   useEffect(() => {
+    mountedRef.current = true;
     activeSpace.current = space;
-    setSnapshot(null);
+    activeScopeRef.current = null;
+    prevScopeRef.current = null;
+    scopeGenRef.current += 1;
+    const initialGen = scopeGenRef.current;
+    pendingSilentFetchRef.current = false;
+    setScopeProject(null);
+    setSnapshotState({ data: null, scope: null, gen: initialGen });
     setLoading(true);
     setLoadError("");
     setStreamLive(false);
@@ -328,26 +417,67 @@ export function FactoryView({ data, openIssue, createIssue, refreshApp }: Factor
     let disposed = false;
     let source: EventSource | null = null;
     let pollTimer: number | null = null;
+    let reconnectTimer: number | null = null;
+    let reconnectAttempt = 0;
+
+    const stopPolling = () => {
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    };
+
+    const clearReconnect = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    };
 
     const startPolling = () => {
       if (disposed || pollTimer !== null) return;
       setStreamLive(false);
       pollTimer = window.setInterval(() => {
+        if (document.hidden && !desktopSession) return;
         void fetchSnapshot(true);
-      }, 3000);
+      }, POLL_INTERVAL_MS);
     };
 
-    void fetchSnapshot(false);
+    const scheduleReconnect = () => {
+      if (disposed || desktopSession || typeof EventSource === "undefined") return;
+      if (reconnectTimer !== null) return;
+      const delay =
+        SSE_RECONNECT_DELAYS_MS[Math.min(reconnectAttempt, SSE_RECONNECT_DELAYS_MS.length - 1)];
+      reconnectAttempt += 1;
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        if (disposed || (document.hidden && !desktopSession)) return;
+        connectStream();
+      }, delay);
+    };
 
-    if (desktopSession || typeof EventSource === "undefined") {
-      startPolling();
-    } else {
-      source = new EventSource(`/api/factory/stream?workspace=${encodeURIComponent(space)}`);
+    const connectStream = () => {
+      if (disposed || desktopSession || typeof EventSource === "undefined") return;
+      clearReconnect();
+      source?.close();
+      const nextSource = new EventSource(`/api/factory/stream?workspace=${encodeURIComponent(space)}`);
+      source = nextSource;
+
       const onSnapshot = (event: Event) => {
-        if (disposed || !(event instanceof MessageEvent) || typeof event.data !== "string") return;
+        if (
+          disposed ||
+          source !== nextSource ||
+          !(event instanceof MessageEvent) ||
+          typeof event.data !== "string"
+        ) {
+          return;
+        }
         try {
           const parsed = JSON.parse(event.data) as FactorySnapshot;
-          setSnapshot(parsed);
+          if (parsed.workspace !== space) return;
+          reconnectAttempt = 0;
+          stopPolling();
+          applySnapshot(parsed, null);
           setLoadError("");
           setLoading(false);
           setStreamLive(true);
@@ -355,24 +485,69 @@ export function FactoryView({ data, openIssue, createIssue, refreshApp }: Factor
           return;
         }
       };
-      source.addEventListener("snapshot", onSnapshot);
-      source.onopen = () => {
-        if (!disposed) setStreamLive(true);
+
+      nextSource.addEventListener("snapshot", onSnapshot);
+      nextSource.onopen = () => {
+        if (disposed || source !== nextSource) return;
+        setStreamLive(true);
       };
-      source.onerror = () => {
-        if (disposed) return;
-        source?.close();
+      nextSource.onerror = () => {
+        if (disposed || source !== nextSource) return;
+        nextSource.close();
         source = null;
         startPolling();
+        scheduleReconnect();
       };
+    };
+
+    const onVisibilityChange = () => {
+      if (disposed || document.hidden) return;
+      void fetchSnapshot(true);
+      if (!source && !desktopSession && typeof EventSource !== "undefined" && reconnectTimer === null) {
+        connectStream();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    void fetchSnapshot(false);
+
+    if (desktopSession || typeof EventSource === "undefined") {
+      startPolling();
+    } else {
+      connectStream();
     }
 
     return () => {
       disposed = true;
+      mountedRef.current = false;
+      clearReconnect();
+      stopPolling();
       source?.close();
-      if (pollTimer !== null) window.clearInterval(pollTimer);
+      source = null;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [space, fetchSnapshot]);
+  }, [space, fetchSnapshot, applySnapshot]);
+
+  useEffect(() => {
+    activeScopeRef.current = activeScope;
+    if (prevScopeRef.current === activeScope) return;
+    prevScopeRef.current = activeScope;
+    scopeGenRef.current += 1;
+    pendingSilentFetchRef.current = false;
+    void fetchSnapshot(false);
+  }, [activeScope, fetchSnapshot]);
+
+  const snapshotRevision = snapshot?.revision;
+  const snapshotWorkspace = snapshot?.workspace;
+  useEffect(() => {
+    if (
+      snapshotRevision !== undefined &&
+      snapshotWorkspace === space &&
+      data.revision > snapshotRevision
+    ) {
+      void fetchSnapshot(true);
+    }
+  }, [data.revision, snapshotRevision, snapshotWorkspace, space, fetchSnapshot]);
 
   const hasLiveRuns = useMemo(
     () => (snapshot?.cards ?? []).some((card) => isRunLive(card.latestRun)),
@@ -408,13 +583,22 @@ export function FactoryView({ data, openIssue, createIssue, refreshApp }: Factor
       if (!showShipped && card.lane === "shipped") return false;
       if (priorityFilter && card.issue.priority !== priorityFilter) return false;
       if (!query) return true;
-      const runModel = card.latestRun?.model ? modelLabel(card.latestRun.model) : "";
+      const runModel = card.latestRun ? formatRunModel(card.latestRun) : "";
+      const runProvider = card.latestRun?.provider ?? "";
+      const runProviderLabel = runProvider ? providerName(runProvider) : "";
+      const overrideRaw = card.latestRun && !runModel ? (card.issue.modelOverride ?? "") : "";
+      const overrideLabel = overrideRaw ? modelLabel(overrideRaw) : "";
       const haystack = [
         card.issue.key,
         card.issue.title,
         card.issue.project,
         projectMap.get(card.issue.project)?.name ?? "",
         runModel,
+        runProvider,
+        runProviderLabel,
+        card.latestRun?.model ?? "",
+        overrideRaw,
+        overrideLabel,
         card.latestRun?.error ?? "",
         card.latestRun?.stage ?? "",
       ]
@@ -479,13 +663,23 @@ export function FactoryView({ data, openIssue, createIssue, refreshApp }: Factor
       };
     }
     if (!activeScope) return base;
+    const isServerScoped =
+      snapshotScope === activeScope &&
+      (snapshot?.cards ?? []).every((c) => c.issue.project === activeScope) &&
+      (snapshot?.runs ?? []).every((r) => r.issueKey.startsWith(`${activeScope}-`));
+    if (isServerScoped) {
+      return {
+        ...base,
+        maxConcurrency: effectiveConfig.maxConcurrency,
+        dailyBudgetUsd: effectiveConfig.dailyBudgetUsd,
+      };
+    }
     const todayPrefix = `${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`;
-    const scopedKeys = new Set(scopedCards.map((c) => c.issue.key));
-    const scopedRuns = (snapshot?.runs ?? []).filter((r) => scopedKeys.has(r.issueKey));
-    const activeRuns = scopedRuns.filter((r) => runningRunStatuses.includes(r.status)).length;
-    const queuedRuns = scopedRuns.filter(
-      (r) => r.status === "queued" || r.status === "retry_wait",
+    const activeRuns = scopedCards.filter((c) => isRunLive(c.latestRun)).length;
+    const queuedRuns = scopedCards.filter(
+      (c) => c.latestRun?.status === "queued" || c.latestRun?.status === "retry_wait",
     ).length;
+    const scopedRuns = (snapshot?.runs ?? []).filter((r) => r.issueKey.startsWith(`${activeScope}-`));
     const spendTodayUsd = scopedRuns.reduce((sum, r) => {
       const ts = r.finishedAt ?? r.createdAt;
       return ts >= todayPrefix ? sum + (r.costUsd ?? 0) : sum;
@@ -511,7 +705,7 @@ export function FactoryView({ data, openIssue, createIssue, refreshApp }: Factor
       dailyBudgetUsd: effectiveConfig.dailyBudgetUsd,
       providers: base.providers,
     };
-  }, [snapshot, activeScope, scopedCards, effectiveConfig]);
+  }, [snapshot, snapshotScope, activeScope, scopedCards, effectiveConfig]);
 
   const enabledCronCount = useMemo(
     () => (snapshot?.crons ?? []).filter((job) => job.enabled).length,
@@ -561,13 +755,32 @@ export function FactoryView({ data, openIssue, createIssue, refreshApp }: Factor
     }
   }
 
+  function runActionNotice(
+    action: FactoryRunAction,
+    defaultLabel: string,
+    next: FactorySnapshot,
+  ): string {
+    if (action.action !== "dispatch_now") return defaultLabel;
+    const updatedCard = next.cards.find((c) => c.issue.key === action.key);
+    const cardMode = updatedCard
+      ? resolveConfig(next.configs, space, updatedCard.issue.project).config.mode
+      : effectiveConfig.mode;
+    if (cardMode !== "running") {
+      return `Queued ${action.key} (factory is ${modeMeta[cardMode].label.toLowerCase()})`;
+    }
+    if (updatedCard && updatedCard.lane === "queue" && !isRunLive(updatedCard.latestRun)) {
+      return `Queued ${action.key} (waiting for an available worker slot)`;
+    }
+    return defaultLabel;
+  }
+
   function runCardAction(action: FactoryRunAction, label: string) {
     withKeyBusy(action.key, async () => {
       try {
         const next = await api<FactorySnapshot>(space, "factory/run-action", action);
-        setSnapshot(next);
+        applySnapshot(next, null);
         setLoadError("");
-        notice(label);
+        notice(runActionNotice(action, label, next));
         void refreshApp();
       } catch (error) {
         notice(errorText(error));
@@ -598,11 +811,33 @@ export function FactoryView({ data, openIssue, createIssue, refreshApp }: Factor
           notice("No queueable issues selected");
           return;
         }
-        await api<{ runs: FactoryRun[] }>(space, "factory/enqueue", { keys: eligible });
-        notice(`Queued ${eligible.length} ${eligible.length === 1 ? "issue" : "issues"}`);
-        setSelectedKeys(new Set());
-        await fetchSnapshot(false);
-        void refreshApp();
+        let queuedCount = 0;
+        const failures: string[] = [];
+        for (let i = 0; i < eligible.length; i += BULK_ENQUEUE_CHUNK_SIZE) {
+          const chunk = eligible.slice(i, i + BULK_ENQUEUE_CHUNK_SIZE);
+          try {
+            await api<{ runs: FactoryRun[] }>(space, "factory/enqueue", { keys: chunk });
+            queuedCount += chunk.length;
+          } catch (error) {
+            failures.push(errorText(error));
+          }
+        }
+        if (failures.length) {
+          notice(
+            queuedCount > 0
+              ? `Queued ${queuedCount} of ${eligible.length}. ${failures[0]}`
+              : failures[0],
+          );
+          if (queuedCount > 0) {
+            await fetchSnapshot(false);
+            void refreshApp();
+          }
+        } else {
+          notice(`Queued ${eligible.length} ${eligible.length === 1 ? "issue" : "issues"}`);
+          setSelectedKeys(new Set());
+          await fetchSnapshot(false);
+          void refreshApp();
+        }
         return;
       }
 
@@ -633,7 +868,7 @@ export function FactoryView({ data, openIssue, createIssue, refreshApp }: Factor
           failures.push(`${card.issue.key}: ${errorText(error)}`);
         }
       }
-      if (latestSnapshot) setSnapshot(latestSnapshot);
+      if (latestSnapshot) applySnapshot(latestSnapshot, null);
       else await fetchSnapshot(false);
       void refreshApp();
       const succeeded = targets.length - failures.length;
@@ -1207,13 +1442,9 @@ function FactoryCardView({
   const { issue, lane, latestRun, blocked } = card;
   const live = isRunLive(latestRun);
   const active = isRunActive(latestRun);
-  const displayModel = latestRun?.model
-    ? modelLabel(latestRun.model)
-    : latestRun?.provider
-      ? providerName(latestRun.provider)
-      : issue.modelOverride
-        ? modelLabel(issue.modelOverride)
-        : "";
+  const displayModel =
+    (latestRun ? formatRunModel(latestRun) : "") ||
+    (issue.modelOverride ? modelLabel(issue.modelOverride) : "");
   const errorSnippet =
     (latestRun &&
       (latestRun.status === "failed" ||
