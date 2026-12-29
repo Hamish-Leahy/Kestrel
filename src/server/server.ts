@@ -88,6 +88,9 @@ function start(db: Database) {
     void factory.tick().catch((error) => console.error("Factory tick failed", error.message));
   };
 
+  let factoryDelay: ReturnType<typeof setTimeout> | undefined;
+  let factoryInterval: ReturnType<typeof setInterval> | undefined;
+
   if (process.env.KESTREL_DEV !== "1") {
     db.exec(
       "UPDATE ai_jobs SET status='Queued' WHERE status='Starting' AND NOT EXISTS(SELECT 1 FROM resolution_sessions s WHERE s.key=ai_jobs.key)",
@@ -98,8 +101,10 @@ function start(db: Database) {
     setTimeout(() => void checkSessions(db), 1500).unref();
     setTimeout(pollReviews, 2500).unref();
     setInterval(pollReviews, 30000).unref();
-    setTimeout(runFactoryTick, 1500).unref();
-    setInterval(runFactoryTick, 5000).unref();
+    factoryDelay = setTimeout(runFactoryTick, 1500);
+    factoryDelay.unref();
+    factoryInterval = setInterval(runFactoryTick, 5000);
+    factoryInterval.unref();
     const scheduled = () => {
       const o = new Tracker(db, defaultWorkspace).options();
       if (
@@ -111,6 +116,10 @@ function start(db: Database) {
     setTimeout(scheduled, 1200).unref();
     setInterval(scheduled, 30000).unref();
   }
+  const stopFactoryTimers = () => {
+    if (factoryDelay) clearTimeout(factoryDelay);
+    if (factoryInterval) clearInterval(factoryInterval);
+  };
   return {
     db,
     runJobs,
@@ -122,7 +131,12 @@ function start(db: Database) {
     factoryHub,
     notifyFactory,
     runFactoryTick,
+    stopFactoryTimers,
   };
+}
+function requireWorkspace(service: Tracker) {
+  if (!service.spaces().some((s) => s.id === service.space))
+    throw new Problem("Workspace not found", 404);
 }
 const cronMutationInput = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("create"), job: cronJobInput }),
@@ -188,6 +202,7 @@ async function dispatch(req: IncomingMessage, url: URL) {
   if (req.method === "GET") {
     switch (path) {
       case "/api/factory/state":
+        requireWorkspace(service);
         return factory.snapshot(service);
       case "/api/session": {
         const issue = service.get(issueKey.parse(url.searchParams.get("key")));
@@ -545,6 +560,7 @@ server.listen(app ? 0 : Number(process.env.KESTREL_PORT || 4317), "127.0.0.1", (
 });
 
 function stop() {
+  services?.stopFactoryTimers();
   services?.factoryHub.close();
   if (app) {
     // No client can keep the unlocked database alive after the native window closes.

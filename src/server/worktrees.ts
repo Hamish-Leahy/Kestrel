@@ -61,6 +61,14 @@ function inUse(tracker: Tracker, tree: Worktree) {
       .get(tree.branch)
   )
     return "Review in progress";
+  if (
+    tracker.db
+      .prepare(
+        "SELECT 1 FROM factory_runs WHERE branch=? AND (status IN ('queued','leased','running','retry_wait') OR leaseUntil>?)",
+      )
+      .get(tree.branch, Date.now())
+  )
+    return "Active factory run";
   return "";
 }
 

@@ -342,6 +342,32 @@ exec "${realGit}" "$@"
   assert.ok(withBroken.errors.some((err) => err.startsWith("INF:")));
 });
 
+test("protects worktrees with an active factory_runs entry and prunes once terminal", async (t) => {
+  const { db, tracker, repo, linkSession } = setup(t);
+  const kes = repo("KES");
+  const doneTree = linkSession("KES", "Done", "f00d0001", { git: kes.git, name: "wt-factory-active" });
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO factory_runs(issueKey,stage,attempt,maxAttempts,status,branch,createdAt)
+     VALUES(?,'verify',1,3,'running',?,?)`,
+  ).run(doneTree.issue.key, doneTree.branch, now);
+
+  const future = Date.now() + 10 * 60 * 1000;
+  const whileRunning = await pruneFactoryWorktrees(tracker, { project: "KES", now: future });
+  assert.equal(whileRunning.removed.length, 0);
+  assert.equal(whileRunning.skipped.length, 1);
+  assert.equal(whileRunning.skipped[0].reason, "Active factory run");
+  assert.equal(existsSync(doneTree.path), true);
+
+  db.prepare("UPDATE factory_runs SET status='passed',finishedAt=? WHERE issueKey=?").run(
+    now,
+    doneTree.issue.key,
+  );
+  const afterDone = await pruneFactoryWorktrees(tracker, { project: "KES", now: future });
+  assert.equal(afterDone.removed.length, 1);
+  assert.equal(existsSync(doneTree.path), false);
+});
+
 test("rejects invalid GC options at the boundary", async (t) => {
   const { tracker } = setup(t);
   await assert.rejects(pruneFactoryWorktrees(tracker, { minIdleMs: -1 }), Problem);
