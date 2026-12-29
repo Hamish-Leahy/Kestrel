@@ -247,6 +247,7 @@ function createFactoryTables(db: Database) {
     ) STRICT;
     CREATE INDEX factory_runs_active ON factory_runs(status, nextRetryAt, id);
     CREATE INDEX factory_runs_issue ON factory_runs(issueKey, id DESC);
+    CREATE INDEX factory_runs_branch ON factory_runs(branch);
 
     CREATE TABLE cron_jobs(
       id INTEGER PRIMARY KEY AUTOINCREMENT,

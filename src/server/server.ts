@@ -33,7 +33,7 @@ import { CronScheduler } from "./cron";
 import { Desktop } from "./desktop";
 import { discovery } from "./discovery";
 import { documentDraft } from "./documentation";
-import { FactoryEngine } from "./factory";
+import { FactoryEngine, readWorkspaceUsageLimits } from "./factory";
 import { FactoryEventHub } from "./factory-sse";
 import { extractKeys, linkedDiff, repoLogos, repoRoot, repositories } from "./git";
 import { Reviews } from "./reviews";
@@ -73,6 +73,7 @@ function start(db: Database) {
   const factory = new FactoryEngine(db, {
     stopSessions: (tracker, targets) =>
       stopIssues(tracker, targets, async () => t3Access.connect(await t3Endpoint())),
+    readUsageLimits: (ws) => readWorkspaceUsageLimits(db, ws),
     runDueCrons: async () => {
       const report = await crons.tick();
       if (report.executed > 0 || report.failed > 0) notifyFactory("all");
@@ -80,10 +81,19 @@ function start(db: Database) {
     onChange: (target) => notifyFactory(target),
   });
   const pollReviews = () =>
-    void reviews.poll().catch((error) => console.error("PR sync failed", error.message));
+    void reviews
+      .poll()
+      .then(() => notifyFactory("all"))
+      .catch((error) => console.error("PR sync failed", error.message));
   const runJobs = () => {
-    void startAssigned(db).catch((error) => console.error("Assignment dispatch failed", error.message));
+    void startAssigned(db)
+      .then(() => notifyFactory("all"))
+      .catch((error) => console.error("Assignment dispatch failed", error.message));
   };
+  const pollSessions = () =>
+    void checkSessions(db)
+      .then(() => notifyFactory("all"))
+      .catch(() => {});
   const runFactoryTick = () => {
     void factory.tick().catch((error) => console.error("Factory tick failed", error.message));
   };
@@ -97,8 +107,8 @@ function start(db: Database) {
     );
     setTimeout(runJobs, 900).unref();
     setInterval(runJobs, 10000).unref();
-    setInterval(() => void checkSessions(db), 30000).unref();
-    setTimeout(() => void checkSessions(db), 1500).unref();
+    setInterval(pollSessions, 30000).unref();
+    setTimeout(pollSessions, 1500).unref();
     setTimeout(pollReviews, 2500).unref();
     setInterval(pollReviews, 30000).unref();
     factoryDelay = setTimeout(runFactoryTick, 1500);
@@ -201,9 +211,16 @@ async function dispatch(req: IncomingMessage, url: URL) {
   const service = new Tracker(db, workspace.parse(url.searchParams.get("workspace")));
   if (req.method === "GET") {
     switch (path) {
-      case "/api/factory/state":
+      case "/api/factory/state": {
         requireWorkspace(service);
-        return factory.snapshot(service);
+        const projectParam = url.searchParams.get("project");
+        const base = factory.snapshot(service);
+        if (!projectParam) return base;
+        return service.factorySnapshot(
+          { providers: base.telemetry.providers },
+          projectKey.parse(projectParam),
+        );
+      }
       case "/api/session": {
         const issue = service.get(issueKey.parse(url.searchParams.get("key")));
         return session(service, issue.resolvingKey || issue.key) ?? null;
@@ -335,7 +352,9 @@ async function dispatch(req: IncomingMessage, url: URL) {
         const { key, version } = z
           .object({ key: issueKey, version: z.number().int().positive() })
           .parse(input);
-        return launch(service, key, version);
+        const resolved = await launch(service, key, version);
+        notifyFactory(service.space);
+        return resolved;
       }
       case "/api/session":
         return checkSession(service, issueKey.parse(input.key));
@@ -404,7 +423,9 @@ async function dispatch(req: IncomingMessage, url: URL) {
           if (confirmation !== `DELETE ${keys.length}`) throw new Problem("Type the full confirmation");
           await snapshot(db);
         }
-        return service.batchProjects(keys, action);
+        const batchResult = service.batchProjects(keys, action);
+        notifyFactory(service.space);
+        return batchResult;
       }
       case "/api/project-action": {
         const { key, action, target, confirmation } = z
@@ -419,7 +440,9 @@ async function dispatch(req: IncomingMessage, url: URL) {
           if (confirmation !== key) throw new Problem("Enter the project key to delete");
           await snapshot(db);
         }
-        return service.projectAction(key, action, target);
+        const actionResult = service.projectAction(key, action, target);
+        notifyFactory("all");
+        return actionResult;
       }
       case "/api/create": {
         const i = service.create(createIssue.parse(input));
@@ -462,12 +485,16 @@ async function dispatch(req: IncomingMessage, url: URL) {
           if (!entry) throw new Problem("A repository changed. Refresh the list and retry.", 409);
           return project.parse({ key: entry.prefix, name: entry.name, path, icon: "code" });
         });
-        return service.importProjects(projects);
+        const imported = service.importProjects(projects);
+        notifyFactory(service.space);
+        return imported;
       }
       case "/api/projects": {
         const { edit, ...p } = project.extend({ edit: z.boolean() }).parse(input);
         if (p.path) p.path = await repoRoot(p.path);
-        return service.saveProject(p, edit);
+        const saved = service.saveProject(p, edit);
+        notifyFactory(service.space);
+        return saved;
       }
       case "/api/link": {
         const { key, sha, remove } = z
