@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import { backup, DatabaseSync, type StatementSync } from "node:sqlite";
@@ -38,11 +38,11 @@ export function initialize(db: Database, encrypted = false, examples = false) {
     "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL",
   );
   const { user_version } = db.prepare("PRAGMA user_version").get() ?? {};
-  if (user_version !== 13) {
+  if (user_version !== 14) {
     db.exec("PRAGMA foreign_keys=OFF");
     transaction(db, () => {
       const current = Number(db.prepare("PRAGMA user_version").get()?.user_version);
-      if (current > 13) throw new Error("Update Kestrel before opening this database");
+      if (current > 14) throw new Error("Update Kestrel before opening this database");
       if (current === 0) {
         db.exec(`
         CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1) STRICT;
@@ -197,6 +197,21 @@ export function initialize(db: Database, encrypted = false, examples = false) {
       `);
       if (current < 12) createSearchIndex(db);
       if (current < 13) createFactoryTables(db);
+      if (current < 14)
+        db.exec(`
+          CREATE TABLE backup_status(
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            state TEXT NOT NULL CHECK(state IN ('running','ok','failed')),
+            startedAt TEXT NOT NULL,
+            finishedAt TEXT,
+            path TEXT,
+            error TEXT,
+            CHECK((state='running')=(finishedAt IS NULL)),
+            CHECK((state='ok')=(path IS NOT NULL)),
+            CHECK((state='failed')=(error IS NOT NULL))
+          ) STRICT;
+          PRAGMA user_version=14;
+        `);
     });
     db.exec("PRAGMA foreign_keys=ON");
   }
@@ -384,14 +399,21 @@ export function transaction<T>(db: Database, action: () => T): T {
     throw error;
   }
 }
-export async function snapshot(db: Database) {
-  const dir = join(home, "backups");
+export const backupsDir = join(home, "backups");
+export async function snapshot(db: Database, dir = backupsDir) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const path = join(dir, `kestrel-${new Date().toISOString().replaceAll(":", "-")}.sqlite`);
-  if (db instanceof DatabaseSync) await backup(db, path);
-  else {
+  const name = `kestrel-${new Date().toISOString().replaceAll(":", "-")}.sqlite`;
+  const path = join(dir, name);
+  // A failed or interrupted copy never takes a snapshot name, so retention can't count it.
+  const partial = join(dir, `.${name}.partial`);
+  try {
+    if (db instanceof DatabaseSync) await backup(db, partial);
     // SQLite3MC inherits the active encryption key for VACUUM INTO.
-    db.prepare("VACUUM INTO ?").run(path);
+    else db.prepare("VACUUM INTO ?").run(partial);
+    renameSync(partial, path);
+  } catch (error) {
+    rmSync(partial, { force: true });
+    throw error;
   }
   return path;
 }

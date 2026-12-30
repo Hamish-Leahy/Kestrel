@@ -134,7 +134,7 @@ test("v12 to v13 migration preserves populated issues, plans, sessions, and PRs 
 
     const migrated = open(path);
     try {
-      assert.equal(migrated.prepare("PRAGMA user_version").get()?.user_version, 13);
+      assert.equal(migrated.prepare("PRAGMA user_version").get()?.user_version, 14);
       assert.deepEqual(migrated.prepare("PRAGMA foreign_key_check").all(), []);
       const after = new Tracker(migrated, "team");
       assert.deepEqual(after.state(), expectedState);

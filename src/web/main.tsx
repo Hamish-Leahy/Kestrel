@@ -47,7 +47,7 @@ import { CreateItem, NewItem } from "./new-item";
 import { Notifications } from "./notifications";
 import { Onboarding } from "./onboarding";
 import { Home, type HubView, PlanEditor } from "./planning";
-import { Profile } from "./settings";
+import { Profile, type SettingsTab } from "./settings";
 import { Tokens, UsagePeriod } from "./tokens";
 import {
   Avatar,
@@ -61,6 +61,7 @@ import {
   type NoticeUndo,
   Popup,
   ProjectIcon,
+  timestamp,
 } from "./ui";
 import { IssueViews } from "./views";
 import { inWorkView } from "./work";
@@ -90,7 +91,8 @@ const navigation = {
 };
 type Page = keyof typeof navigation;
 type Overlay =
-  | { kind: "search" | "settings" | "profile" | "mcp" | "workspace" }
+  | { kind: "search" | "profile" | "mcp" | "workspace" }
+  | { kind: "settings"; tab?: SettingsTab }
   | { kind: "archiveDone"; issues: Issue[] }
   | { kind: "project"; project?: Project }
   | { kind: "plan"; initial: Partial<PlanDraft> }
@@ -631,6 +633,17 @@ function App() {
                 Reconnecting to Kestrel…
               </div>
             )}
+            {data.options.backups.enabled && data.backup?.state === "failed" && (
+              <div role="alert" className="offline">
+                Scheduled backup failed {timestamp(data.backup.finishedAt)}. {data.backup.error}{" "}
+                <button
+                  className="text-button"
+                  onClick={() => setOverlay({ kind: "settings", tab: "Data" })}
+                >
+                  Review backups
+                </button>
+              </div>
+            )}
             <div className="main-header">
               {mobileToggle}
               {collapsed && (
@@ -855,7 +868,13 @@ function App() {
           )}
           {overlay?.kind === "profile" && <Profile data={data} refresh={refresh} close={close} />}
           {(overlay?.kind === "settings" || overlay?.kind === "mcp") && (
-            <Preferences data={data} mcp={overlay.kind === "mcp"} refresh={refresh} close={close} />
+            <Preferences
+              data={data}
+              mcp={overlay.kind === "mcp"}
+              tab={overlay.kind === "settings" ? overlay.tab : undefined}
+              refresh={refresh}
+              close={close}
+            />
           )}
           {toast && (
             <div role="status" className="toast">

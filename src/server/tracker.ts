@@ -67,6 +67,7 @@ import {
   type Workspace,
 } from "../shared/model";
 import { truncate } from "../shared/text";
+import { lastBackup } from "./backup-schedule";
 import { allocate, type Database, transaction } from "./storage";
 import { readUsage, type UsageLink } from "./usage";
 
@@ -507,6 +508,7 @@ export class Tracker {
       alertCursor: Number(this.db.prepare("SELECT max(id) AS id FROM alerts").get()?.id ?? 0),
       alerts: this.alerts(false),
       recentAlerts: this.alerts(true),
+      backup: lastBackup(this.db),
     };
   }
   plans() {

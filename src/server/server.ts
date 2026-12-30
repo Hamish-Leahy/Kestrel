@@ -29,6 +29,7 @@ import {
   type Workspace,
   workspace,
 } from "../shared/model";
+import { BackupScheduler } from "./backup-schedule";
 import { CronScheduler } from "./cron";
 import { Desktop } from "./desktop";
 import { discovery } from "./discovery";
@@ -97,6 +98,9 @@ function start(db: Database) {
   const runFactoryTick = () => {
     void factory.tick().catch((error) => console.error("Factory tick failed", error.message));
   };
+  const backups = new BackupScheduler(db, () => new Tracker(db, defaultWorkspace).options().backups);
+  const runBackups = () =>
+    void backups.tick().catch((error) => console.error("Scheduled backup failed", error.message));
 
   let factoryDelay: ReturnType<typeof setTimeout> | undefined;
   let factoryInterval: ReturnType<typeof setInterval> | undefined;
@@ -125,6 +129,8 @@ function start(db: Database) {
     };
     setTimeout(scheduled, 1200).unref();
     setInterval(scheduled, 30000).unref();
+    setTimeout(runBackups, 3000).unref();
+    setInterval(runBackups, 60000).unref();
   }
   const stopFactoryTimers = () => {
     if (factoryDelay) clearTimeout(factoryDelay);
@@ -132,6 +138,7 @@ function start(db: Database) {
   };
   return {
     db,
+    backups,
     runJobs,
     syncer,
     reviews,
@@ -206,8 +213,18 @@ async function dispatch(req: IncomingMessage, url: URL) {
     }
   }
   if (!services) throw new Problem("Unlock Kestrel and finish setup first.", 423);
-  const { db, syncer, reviews, pollReviews, runJobs, factory, crons, notifyFactory, runFactoryTick } =
-    services;
+  const {
+    db,
+    backups,
+    syncer,
+    reviews,
+    pollReviews,
+    runJobs,
+    factory,
+    crons,
+    notifyFactory,
+    runFactoryTick,
+  } = services;
   const service = new Tracker(db, workspace.parse(url.searchParams.get("workspace")));
   if (req.method === "GET") {
     switch (path) {
@@ -227,6 +244,8 @@ async function dispatch(req: IncomingMessage, url: URL) {
       }
       case "/api/sync":
         return syncer.report;
+      case "/api/backup":
+        return backups.status();
       case "/api/state":
         return service.state();
       case "/api/usage":
