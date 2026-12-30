@@ -30,7 +30,7 @@ import { Dropdown } from "./dropdown";
 import { KindIcon } from "./item-types";
 import { LogoPicker } from "./logos";
 import { ProjectActions } from "./management";
-import { SettingsBody } from "./settings";
+import { SettingsBody, type SettingsTab } from "./settings";
 import {
   api,
   CopyButton,
@@ -654,11 +654,13 @@ export function CommandMenu({
 export function Preferences({
   data,
   mcp,
+  tab,
   refresh,
   close,
 }: {
   data: State;
   mcp: boolean;
+  tab?: SettingsTab;
   refresh: () => Promise<void>;
   close: () => void;
 }) {
@@ -723,7 +725,7 @@ export function Preferences({
           </p>
         </>
       ) : (
-        <SettingsBody data={data} close={close} refresh={refresh}>
+        <SettingsBody data={data} close={close} refresh={refresh} initial={tab}>
           <h3>Local database</h3>
           <p>
             Save a consistent SQLite snapshot of all workspaces on this Mac.{" "}

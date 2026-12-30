@@ -380,6 +380,7 @@ export interface State {
   alerts: ReviewAlert[];
   recentAlerts: ReviewAlert[];
   alertCursor: number;
+  backup: BackupRun | null;
 }
 export interface Detail {
   issue: Issue;
@@ -408,6 +409,29 @@ export interface Discovery {
   checked: string;
   skipped: number;
   limited: boolean;
+}
+
+export const backupRetention = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("count"), count: z.number().int().min(1).max(1000) }),
+  z.object({ kind: z.literal("days"), days: z.number().int().min(1).max(3650) }),
+]);
+export type BackupRetention = z.infer<typeof backupRetention>;
+export const backupSchedule = z.object({
+  enabled: z.boolean(),
+  intervalHours: z.number().int().min(1).max(720),
+  retention: backupRetention,
+});
+export type BackupSchedule = z.infer<typeof backupSchedule>;
+export type BackupRun =
+  | { state: "running"; startedAt: string }
+  | { state: "ok"; startedAt: string; finishedAt: string; path: string }
+  | { state: "failed"; startedAt: string; finishedAt: string; error: string };
+export interface BackupStatus {
+  last: BackupRun | null;
+  next: string | null;
+  folder: string;
+  bytes: number;
+  snapshots: number;
 }
 
 export const preferences = z.object({
@@ -450,6 +474,11 @@ export const preferences = z.object({
   desktopMcp: z.boolean().default(false),
   aiWrites: z.boolean().default(true),
   aiClaims: z.boolean().default(true),
+  backups: backupSchedule.default({
+    enabled: false,
+    intervalHours: 24,
+    retention: { kind: "count", count: 14 },
+  }),
 });
 export type Options = z.infer<typeof preferences>;
 export interface SyncReport {

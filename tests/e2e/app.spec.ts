@@ -357,3 +357,60 @@ test("linked diffs highlight code and persist inline comments on the correct sid
   await open.click();
   await expect(viewer.locator('[data-sign="-"] + .diff-note')).toContainText("Check this value");
 });
+
+test("Settings schedule backups and a failed scheduled run raises an alert", async ({
+  page,
+  request,
+}) => {
+  await page.goto("/#/personal/home");
+  const dialog = page.getByRole("dialog");
+  const openData = async () => {
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await dialog.getByRole("button", { name: "Data", exact: true }).click();
+  };
+  await openData();
+  await expect(dialog.getByText("Schedule · Off")).toBeVisible();
+  await expect(dialog.getByText("Last scheduled backup · None yet")).toBeVisible();
+  await expect(dialog.getByText(/^Backups folder · /)).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Back up now" })).toBeVisible();
+  await dialog.getByLabel("Back up automatically").check();
+  await dialog.getByLabel("Interval (hours)").fill("12");
+  await dialog.getByLabel("Retention", { exact: true }).click();
+  await page.getByRole("option", { name: "Keep snapshots for some days" }).click();
+  await dialog.getByLabel("Days to keep (1–3650)").fill("45");
+  await dialog.getByRole("button", { name: "Save changes" }).click();
+  await expect(dialog).toHaveCount(0);
+  const { options } = await (await request.get("/api/state?workspace=personal")).json();
+  expect(options.backups).toEqual({
+    enabled: true,
+    intervalHours: 12,
+    retention: { kind: "days", days: 45 },
+  });
+
+  const failedAt = new Date().toISOString();
+  await page.route("**/api/state?*", async (route) => {
+    const response = await route.fetch();
+    const state = await response.json();
+    state.backup = {
+      state: "failed",
+      startedAt: failedAt,
+      finishedAt: failedAt,
+      error: "Couldn't save a backup: disk full",
+    };
+    await route.fulfill({ response, json: state });
+  });
+  await page.reload();
+  const alert = page.getByRole("alert").filter({ hasText: "Scheduled backup failed" });
+  await expect(alert).toContainText("disk full");
+  await alert.getByRole("button", { name: "Review backups" }).click();
+  await expect(dialog.getByRole("button", { name: "Data", exact: true })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(dialog.getByText("Schedule · Every 12 hours, keeping 45 days")).toBeVisible();
+  await expect(dialog.getByLabel("Days to keep (1–3650)")).toHaveValue("45");
+  await dialog.getByLabel("Back up automatically").uncheck();
+  await dialog.getByRole("button", { name: "Save changes" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(alert).toHaveCount(0);
+});

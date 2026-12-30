@@ -615,7 +615,7 @@ test("upgrading a version 5 tracker preserves the existing PR, review and T3 ses
     assert.deepEqual(restored.get(key), before);
     assert.equal(restored.get(key).version, version);
     assert.equal(session(restored, key)?.branch, branch);
-    assert.equal(migrated.prepare("PRAGMA user_version").get()?.user_version, 13);
+    assert.equal(migrated.prepare("PRAGMA user_version").get()?.user_version, 14);
     assert.deepEqual(migrated.prepare("PRAGMA foreign_key_check").all(), []);
   } finally {
     migrated.close();

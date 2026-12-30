@@ -19,6 +19,8 @@ export const dropSearch = `
     .join(" ")}
   DROP TABLE search_index; DROP TABLE search_docs;`;
 
+// Return a database to its shape before the version 14 backup status table.
+export const dropBackupStatus = "DROP TABLE backup_status;";
+
 // Return a database to its shape before the version 13 factory and cron tables.
-export const dropFactory =
-  "DROP TABLE cron_runs; DROP TABLE cron_jobs; DROP TABLE factory_runs; DROP TABLE factories;";
+export const dropFactory = `${dropBackupStatus} DROP TABLE cron_runs; DROP TABLE cron_jobs; DROP TABLE factory_runs; DROP TABLE factories;`;

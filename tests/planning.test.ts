@@ -34,7 +34,7 @@ test("version 6 workspaces, issue history and preferences survive the planning m
   const db = openDatabase(path);
   t.after(() => db.close());
   const after = new Tracker(db, "team");
-  assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 13);
+  assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 14);
   assert.deepEqual(after.state(), before);
   assert.deepEqual(after.detail(issue.key), detail);
   const plan = after.createPlan({ title: "Offline drafts" });
@@ -187,7 +187,7 @@ test("version 7 plans retain ownership, content and links through review and ass
   const migrated = openDatabase(path);
   t.after(() => migrated.close());
   const after = new Tracker(migrated, "team");
-  assert.equal(migrated.prepare("PRAGMA user_version").get()?.user_version, 13);
+  assert.equal(migrated.prepare("PRAGMA user_version").get()?.user_version, 14);
   assert.deepEqual(after.plan(plan.id), linked.plan);
   assert.deepEqual(after.plan(manual.id), manual);
   assert.deepEqual(after.plan(doc.id), { ...doc, reviewSource: "Code generator" });

@@ -144,7 +144,7 @@ test("a version 11 database builds its index on open, plain and encrypted", (t) 
 
     const db = open(path);
     const after = helpers(db);
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 13);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 14);
     assert.deepEqual(after.all("docs"), [issue.key]);
     assert.deepEqual(after.all("ship"), [plan.id]);
     // Encrypted backups use VACUUM INTO, which may renumber the implicit issue rowids.

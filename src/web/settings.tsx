@@ -2,6 +2,8 @@ import { Bot, Building2, Database, GitBranch, ListTodo, Palette, RefreshCw } fro
 import { useContext, useEffect, useState } from "react";
 import {
   assignees,
+  type BackupSchedule,
+  type BackupStatus,
   type Options,
   priorities,
   providers,
@@ -12,7 +14,7 @@ import {
 import { ChooseFolder } from "./discovery";
 import { Dropdown } from "./dropdown";
 import { LogoPicker } from "./logos";
-import { api, errorText, initials, Modal, Notice, timestamp } from "./ui";
+import { api, CopyButton, errorText, initials, Modal, Notice, timestamp } from "./ui";
 
 type SettingsProps = {
   data: State;
@@ -92,14 +94,139 @@ const tabs = {
   "AI agents": Bot,
   Data: Database,
 };
-type Tab = keyof typeof tabs;
+export type SettingsTab = keyof typeof tabs;
+const units = ["B", "KB", "MB", "GB", "TB"];
+function size(bytes: number) {
+  const power = Math.min(units.length - 1, Math.floor(Math.log(Math.max(bytes, 1)) / Math.log(1024)));
+  return `${(bytes / 1024 ** power).toFixed(power ? 1 : 0)} ${units[power]}`;
+}
+function ScheduledBackups({
+  value,
+  saved,
+  status,
+  change,
+}: {
+  value: BackupSchedule;
+  saved: BackupSchedule;
+  status?: BackupStatus;
+  change: (value: BackupSchedule) => void;
+}) {
+  const { retention } = value;
+  const keep = retention.kind === "count" ? retention.count : retention.days;
+  const last = status?.last;
+  return (
+    <>
+      <h3>Scheduled backups</h3>
+      <label className="toggle">
+        <span>
+          Back up automatically
+          <small>Saves a snapshot to the backups folder while Kestrel is running.</small>
+        </span>
+        <input
+          type="checkbox"
+          checked={value.enabled}
+          onChange={(e) => change({ ...value, enabled: e.target.checked })}
+        />
+      </label>
+      <div className="pair">
+        <label>
+          Interval (hours)
+          <input
+            type="number"
+            min={1}
+            max={720}
+            value={value.intervalHours || ""}
+            onChange={(e) => change({ ...value, intervalHours: Number(e.target.value) })}
+          />
+        </label>
+        <label>
+          Retention
+          <Dropdown
+            aria-label="Retention"
+            value={retention.kind}
+            onChange={(e) =>
+              change({
+                ...value,
+                retention:
+                  e.target.value === "days" ? { kind: "days", days: 30 } : { kind: "count", count: 14 },
+              })
+            }
+          >
+            <option value="count">Keep a number of snapshots</option>
+            <option value="days">Keep snapshots for some days</option>
+          </Dropdown>
+        </label>
+      </div>
+      <label>
+        {retention.kind === "count" ? "Snapshots to keep (1–1000)" : "Days to keep (1–3650)"}
+        <input
+          type="number"
+          min={1}
+          max={retention.kind === "count" ? 1000 : 3650}
+          value={keep || ""}
+          onChange={(e) => {
+            const n = Number(e.target.value);
+            change({
+              ...value,
+              retention:
+                retention.kind === "count" ? { kind: "count", count: n } : { kind: "days", days: n },
+            });
+          }}
+        />
+      </label>
+      <p>
+        After each scheduled backup, Kestrel removes older snapshots named <code>kestrel-*.sqlite</code>,
+        including manual ones. Other files and folders in the backups folder are never removed.
+      </p>
+      {status && (
+        <>
+          <p>
+            Schedule ·{" "}
+            {saved.enabled
+              ? `Every ${saved.intervalHours} ${saved.intervalHours === 1 ? "hour" : "hours"}, keeping ${
+                  saved.retention.kind === "count"
+                    ? `the latest ${saved.retention.count}`
+                    : `${saved.retention.days} days`
+                }`
+              : "Off"}
+            {status.next && ` · Next ${timestamp(status.next)}`}
+          </p>
+          {last?.state === "failed" ? (
+            <p role="alert">
+              Last scheduled backup failed {timestamp(last.finishedAt)} · {last.error}
+            </p>
+          ) : (
+            <p>
+              Last scheduled backup ·{" "}
+              {!last ? (
+                "None yet"
+              ) : last.state === "running" ? (
+                `Started ${timestamp(last.startedAt)}, still running`
+              ) : (
+                <>
+                  {timestamp(last.finishedAt)} · <code>{last.path}</code>
+                </>
+              )}
+            </p>
+          )}
+          <p>
+            Backups folder · {size(status.bytes)} · {status.snapshots}{" "}
+            {status.snapshots === 1 ? "snapshot" : "snapshots"} · <code>{status.folder}</code>{" "}
+            <CopyButton text={status.folder} />
+          </p>
+        </>
+      )}
+    </>
+  );
+}
 export function SettingsBody({
   data,
   close,
   refresh,
+  initial = "Workspace",
   children,
-}: SettingsProps & { children: React.ReactNode }) {
-  const [tab, select] = useState<Tab>("Workspace");
+}: SettingsProps & { initial?: SettingsTab; children: React.ReactNode }) {
+  const [tab, select] = useState<SettingsTab>(initial);
   const space = data.spaces.find((w) => w.id === data.workspace);
   const [workspace, setWorkspace] = useState(space?.name ?? "");
   const [logo, setLogo] = useState(space?.logo ?? null);
@@ -109,6 +236,7 @@ export function SettingsBody({
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [report, setReport] = useState<SyncReport>();
+  const [backups, setBackups] = useState<BackupStatus>();
   const notice = useContext(Notice);
   useEffect(() => {
     if (tab === "Git & sync")
@@ -116,6 +244,13 @@ export function SettingsBody({
         .then(setReport)
         .catch((e) => setError(errorText(e)));
   }, [data.workspace, tab]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new revision can follow a scheduled run
+  useEffect(() => {
+    if (tab === "Data")
+      api<BackupStatus>(data.workspace, "backup")
+        .then(setBackups)
+        .catch((e) => setError(errorText(e)));
+  }, [data.workspace, data.revision, tab]);
   const set = (v: Partial<Options>) => setValues((old) => ({ ...old, ...v }));
   async function save(scan = false) {
     if (busy) return;
@@ -192,7 +327,7 @@ export function SettingsBody({
     <>
       <div className="settings-layout">
         <div className="settings-tabs">
-          {(Object.keys(tabs) as Tab[]).map((t) => {
+          {(Object.keys(tabs) as SettingsTab[]).map((t) => {
             const Icon = tabs[t];
             return (
               <button
@@ -420,7 +555,17 @@ export function SettingsBody({
               <p>MCP agents can claim unblocked work that is not already queued for a T3 session.</p>
             </>
           )}
-          {tab === "Data" && children}
+          {tab === "Data" && (
+            <>
+              <ScheduledBackups
+                value={values.backups}
+                saved={data.options.backups}
+                status={backups}
+                change={(next) => set({ backups: next })}
+              />
+              {children}
+            </>
+          )}
         </div>
       </div>
       <div className="settings-footer">

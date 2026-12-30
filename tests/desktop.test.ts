@@ -135,7 +135,7 @@ test("desktop upgrades remove only unused starter projects and preserve project 
     const updated = openVault(file, password, false);
     try {
       const personal = new Tracker(updated, "personal");
-      assert.equal(updated.prepare("PRAGMA user_version").get()?.user_version, 13);
+      assert.equal(updated.prepare("PRAGMA user_version").get()?.user_version, 14);
       assert.deepEqual(updated.prepare("PRAGMA foreign_key_check").all(), []);
       assert.equal(personal.projects()[0].name, "Personal");
       const previous = new Tracker(updated, "hld");
